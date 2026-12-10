@@ -5,9 +5,26 @@ import re
 import shutil
 import subprocess
 import json
+import io
+import zipfile
+from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 RULE_VERSION=4
+
+
+@lru_cache(maxsize=32)
+def zone_info(key,force_bundled=False):
+    """Embedded Windows Python has no OS IANA database; ship data, not a network dependency."""
+    if not force_bundled:
+        try:return ZoneInfo(key)
+        except ZoneInfoNotFoundError:pass
+    try:
+        with zipfile.ZipFile(Path(__file__).resolve().parent/'vendor/tzdata-zoneinfo.zip') as archive:
+            raw=archive.read('tzdata/zoneinfo/'+key)
+        return ZoneInfo.from_file(io.BytesIO(raw),key=key)
+    except (OSError,KeyError,ValueError,zipfile.BadZipFile) as e:
+        raise ZoneInfoNotFoundError('Timezone data unavailable: '+key) from e
 
 
 def filename_start(name):
@@ -69,7 +86,7 @@ def extract(name,probe=None,evidence='filename',rules=None,camera_name=''):
     if start and duration is not None:
         if zone:
             try:
-                tz=ZoneInfo(zone)
+                tz=zone_info(zone)
                 for fold in (0,1):
                     end_value=(start.replace(tzinfo=tz,fold=fold).astimezone(dt.timezone.utc)+dt.timedelta(seconds=duration)).astimezone(tz).replace(tzinfo=None).isoformat(sep=' ',timespec='milliseconds')
                     if end_value not in end_candidates:end_candidates.append(end_value)
@@ -80,9 +97,9 @@ def extract(name,probe=None,evidence='filename',rules=None,camera_name=''):
     local_zone=context.get('timezone');local_start=None;local_end=None
     if start and zone and local_zone and len(end_candidates)<=1:
         try:
-            a=start.replace(tzinfo=ZoneInfo(zone)).astimezone(ZoneInfo(local_zone))
+            a=start.replace(tzinfo=zone_info(zone)).astimezone(zone_info(local_zone))
             local_start=a.isoformat(sep=' ',timespec='seconds')
-            if duration is not None:local_end=(a.astimezone(dt.timezone.utc)+dt.timedelta(seconds=duration)).astimezone(ZoneInfo(local_zone)).isoformat(sep=' ',timespec='milliseconds')
+            if duration is not None:local_end=(a.astimezone(dt.timezone.utc)+dt.timedelta(seconds=duration)).astimezone(zone_info(local_zone)).isoformat(sep=' ',timespec='milliseconds')
         except ZoneInfoNotFoundError:pass
     reason=''
     if duration is None:reason='视频未提供有效时长；无法计算结束时间' if probe else '没有可读取的视频或历史时长记录'
