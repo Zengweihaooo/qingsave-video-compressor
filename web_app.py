@@ -28,6 +28,7 @@ import retime
 import video_repair
 import time
 import processing_time
+import upload_manager
 import pipeline_runtime as pipeline
 
 TOKEN = secrets.token_urlsafe(32)
@@ -45,6 +46,16 @@ active_owners = {}
 exiting = False
 QUEUE_FILE = 'queue.json'
 TIME_ESTIMATOR = processing_time.Estimator()
+UPLOAD_LEDGER = None
+UPLOAD_LEDGER_LOCK = threading.Lock()
+
+def upload_ledger():
+    global UPLOAD_LEDGER
+    with UPLOAD_LEDGER_LOCK:
+        if UPLOAD_LEDGER is None:
+            UPLOAD_LEDGER = upload_manager.Ledger(applog.DATA_DIR, LIBRARY_ROOTS)
+    return UPLOAD_LEDGER
+
 PREFERRED_PORT = 39390  # fixed so a bookmark / the launcher always finds the running copy
 TEMP_PARTIAL_RE = re.compile(r'^\.[0-9a-f]{32}\.partial\.mp4$')
 hardware = {'status': 'idle', 'items': [], 'gpu': '', 'auto': ''}
@@ -969,6 +980,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/health':
             self.reply({'build': BUILD, 'busy': state['busy'] or sd.job['running'] or library.job['running'] or video_repair.state()['running'],
                         'openosv_installed': osv.tool().is_file(), 'can_quit': SERVER['quit_button']}); return
+        if self.path == '/uploads':
+            html=(c.BASE/'上传管理.html').read_text(encoding='utf8').replace('__TOKEN__',TOKEN).encode()
+            self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(html); return
         if self.path == '/library':
             html=(c.BASE/'素材日历.html').read_text(encoding='utf8').replace('__TOKEN__',TOKEN).replace('/*__MODE__*/',"const MODE='live';").encode()
             self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(html); return
@@ -997,6 +1011,32 @@ class Handler(BaseHTTPRequestHandler):
                     target.unlink(missing_ok=True); raise
             if length>1000000: raise ValueError('请求过大')
             data=json.loads(self.rfile.read(length) or '{}')
+            if self.path.startswith('/uploads/'):
+                ledger = upload_ledger()
+                if self.path == '/uploads/state':
+                    self.reply({'summary': ledger.summary(), 'rows': ledger.rows(str(data.get('query',''))[:300], str(data.get('status',''))), 'folders': [{k:v for k,v in g.items() if k!='files'} for g in ledger.folder_snapshots()], 'cloud_inventory':ledger.inventory()}); return
+                if self.path == '/uploads/record':
+                    count=data.get('observed_count');size=data.get('observed_bytes')
+                    if count is not None and (isinstance(count,bool) or not isinstance(count,int) or count<0): raise ValueError('文件数必须是非负整数')
+                    if size is not None and (isinstance(size,bool) or not isinstance(size,int) or size<0): raise ValueError('字节数必须是非负整数')
+                    self.reply(ledger.record_folder(str(data.get('folder','')),str(data.get('state','')),count,size,str(data.get('note',''))));return
+                if self.path == '/uploads/scan':
+                    if working(): raise ValueError('请等当前压缩、导入或修复完成后再校验上传素材')
+                    self.reply(ledger.start_scan()); return
+                if self.path == '/uploads/timeline':
+                    if working(): raise ValueError('请等当前压缩、导入或修复完成后再读取时间线')
+                    self.reply(ledger.start_timelines()); return
+                if self.path == '/uploads/prepare':
+                    if ledger.job['running']: raise ValueError('请等待校验完成')
+                    self.reply(ledger.prepare()); return
+                if self.path == '/uploads/export':
+                    folder=applog.DATA_DIR/'upload-exports';folder.mkdir(exist_ok=True)
+                    stamp=dt.datetime.now().strftime('%Y%m%d-%H%M%S');csv_path=folder/(stamp+'.csv');json_path=folder/(stamp+'.json')
+                    query=str(data.get('query',''))[:300];status=str(data.get('status',''))
+                    csv_path.write_text(ledger.export(query,status),encoding='utf8');json_path.write_text(json.dumps(ledger.rows(query,status),ensure_ascii=False,indent=2),encoding='utf8')
+                    catalog_path=folder/(stamp+'-file-catalog.csv');catalog_path.write_text(ledger.export_catalog(local=status=='local'),encoding='utf8')
+                    self.reply({'csv':str(csv_path),'json':str(json_path),'catalog_csv':str(catalog_path),'ssd_backup':ledger.backup()});return
+                raise ValueError('未知上传管理操作')
             if self.path == '/repair':
                 action = data.get('action', 'state')
                 if action == 'state': self.reply(video_repair.state()); return

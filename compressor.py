@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 import pipeline_runtime as pipeline
+import source_metadata
 from spherical import inject
 try:  # the legacy desktop window only; the web app works without Tk (portable Windows Python has none)
     import tkinter as tk
@@ -354,6 +355,14 @@ def recycle(record, manifest, cancel, mode='trash', fast=False, owner=None):
             raise ValueError('文件状态已发生变化，请使用“压缩后匹配删除”进行完整校验')
     elif checked_digest(src) != record['source_sha256'] or checked_digest(dst) != record['output_sha256']:
         raise ValueError('文件已发生变化，拒绝删除')
+    # Byte-for-byte camera metadata is mandatory even for legacy completed outputs.
+    # Never infer this from FFmpeg's generic -map_metadata flag.
+    if not record.get('metadata_preservation'):
+        record['metadata_preservation']=source_metadata.preserve(src,dst,record['source_sha256'],probe(src,cancel),cancel)
+        record['source_metadata']=record['metadata_preservation']
+        save_record(manifest,record)
+    bundle=record['metadata_preservation']
+    source_metadata.verify(dst.parent/bundle['name'],bundle,src,cancel)
     if record.get('panorama') and not any('spherical' in str(s).lower() for s in video(probe(dst, cancel)).get('side_data_list', [])):
         raise ValueError('全景标记缺失，拒绝删除')
     if not fast:
@@ -367,8 +376,8 @@ def recycle(record, manifest, cancel, mode='trash', fast=False, owner=None):
         else:
             validate(probe(src, cancel), dst, cancel,
                      (lambda seconds: update_progress(owner, current_seconds=seconds)) if owner else None, mode=record.get('verification_mode','cpu'))
-    if not record.get('video_copy') and dst.stat().st_size >= src.stat().st_size:
-        raise ValueError('成品未变小，保留原片')
+    if not record.get('video_copy') and dst.stat().st_size+(dst.parent/bundle['name']).stat().st_size >= src.stat().st_size:
+        raise ValueError('成品与完整元数据包合计未变小，保留原片')
     if cancel.is_set():
         raise RuntimeError('已取消')
     if not fast and (checked_digest(src) != record['source_sha256'] or checked_digest(dst) != record['output_sha256']):
@@ -541,6 +550,8 @@ class App(tk.Tk if tk else object):
                 if v.get('bit_rate'): rate = min(rate, int(int(v['bit_rate']) * 0.9))
                 tenbit = '10' in v.get('pix_fmt', '') or '12' in v.get('pix_fmt', '')
                 original_hash = digest_progress(self, src, '读取原片并校验内容')
+                update_progress(self,phase='逐字节保存全部相机元数据',current_seconds=0)
+                metadata_receipt=source_metadata.preserve(src,dst,original_hash,info,self.cancel)
                 used, used_tuned, skipped = None, True, []
                 for engine in ([] if copy_video else candidates(choice)):
                     quality = QUALITY.get(vl, {}).get(engine)
@@ -594,7 +605,8 @@ class App(tk.Tk if tk else object):
                         dst.unlink()
                         raise
                 temp.unlink()
-                record = {'version': 2, 'verification_mode': checked_with, 'source': str(src), 'output': str(dst), 'source_sha256': original_hash, 'output_sha256': digest_progress(self, dst, '校验并记录成品'), 'verified': True, 'deleted': False, 'engine': used, 'panorama': pano, 'video_copy': copy_video, 'source_state': file_state(src), 'output_state': file_state(dst)}
+                source_metadata.verify(dst.parent/metadata_receipt['name'],metadata_receipt,src,self.cancel)
+                record = {'version': 3, 'source_probe':info, 'output_probe':probe(dst,self.cancel), 'encoding_parameters':{'video_setting':vl,'audio_setting':al,'selected_encoder':used,'video_arguments':video_args,'audio_arguments':audio_args,'nominal_rate_control_bps':rate,'rate_control_basis':'encoder target or CRF/CQ cap; not measured output bitrate'}, 'metadata_preservation':metadata_receipt, 'source_metadata':metadata_receipt, 'verification_mode': checked_with, 'source': str(src), 'output': str(dst), 'source_sha256': original_hash, 'output_sha256': digest_progress(self, dst, '校验并记录成品'), 'verified': True, 'deleted': False, 'engine': used, 'panorama': pano, 'video_copy': copy_video, 'source_state': file_state(src), 'output_state': file_state(dst)}
                 manifest = dst.with_suffix('.mp4.dji.json'); save_record(manifest, record)
                 source_marker = src.with_suffix(src.suffix + '.dji.json')
                 if source_marker != manifest:
@@ -602,7 +614,7 @@ class App(tk.Tk if tk else object):
                     except OSError as marker_error: self.events.put(f'提示：无法在原片目录写入隐藏完成标记：{marker_error}')
                 if hasattr(self, 'manifests'):
                     self.manifests.append(str(manifest))
-                saving = 1 - dst.stat().st_size / src.stat().st_size
+                saving = 1 - (dst.stat().st_size+(dst.parent/metadata_receipt['name']).stat().st_size) / src.stat().st_size
                 self.events.put(f'完成：{dst.name}；体积变化 {saving:+.1%}（正数为节省）')
                 if delete:
                     self.events.put(recycle(record, manifest, self.cancel, 'permanent' if delete == 'permanent' else 'trash', owner=self))

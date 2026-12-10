@@ -105,7 +105,9 @@ def _return_one(entry):
     if not record.get('verified') or record.get('source') != entry['source']: return False
     if not staged.is_file(): return False
     expected = record['output_sha256']
-    if free(target.parent) < staged.stat().st_size + RESERVE:
+    bundle=record.get('metadata_preservation')
+    bundle_size=(staged.parent/bundle['name']).stat().st_size if bundle else 0
+    if free(target.parent) < staged.stat().st_size + bundle_size + RESERVE:
         entry.update(status='waiting', message='已完整验证，暂存在桌面，等待目标盘空间')
         return False
     final_manifest = target.with_suffix('.mp4.dji.json')
@@ -132,6 +134,16 @@ def _return_one(entry):
             # Windows rename refuses an existing destination; POSIX link also refuses overwrite.
             if os.name == 'nt': os.rename(partial, target)
             else: os.link(partial, target); partial.unlink()
+        bundle=record.get('metadata_preservation')
+        if bundle:
+            source_bundle=staged.parent/bundle['name'];c.source_metadata.verify(source_bundle,bundle,None,STOP)
+            target_bundle=target.parent/(target.name+c.source_metadata.SUFFIX)
+            if not target_bundle.exists():
+                with source_bundle.open('rb') as inp,target_bundle.open('xb') as out:
+                    shutil.copyfileobj(inp,out,4*1024*1024);out.flush();os.fsync(out.fileno())
+            moved_bundle={**bundle,'name':target_bundle.name}
+            c.source_metadata.verify(target_bundle,moved_bundle,None,STOP)
+            record['metadata_preservation']=moved_bundle;record['source_metadata']=moved_bundle
         record.update(output=str(target), output_state=c.file_state(target))
         c.save_record(final_manifest, record)
         marker = Path(entry['source']).with_suffix(Path(entry['source']).suffix + '.dji.json')
@@ -143,6 +155,7 @@ def _return_one(entry):
             c.recycle(record, final_manifest, STOP, 'permanent' if entry['delete_mode'] == 'permanent' else 'trash', fast=True)
         staged.unlink()
         manifest.unlink(missing_ok=True)
+        if bundle and source_bundle!=target_bundle:source_bundle.unlink(missing_ok=True)
         if marker.exists(): c.save_record(marker, record)
         root = desktop_root().resolve()
         parent = staged.parent.resolve()

@@ -218,6 +218,12 @@ def _retarget_records(folder, mapping):
     """Rename `<video>.dji.json` and replace old video names inside every record in the folder."""
     changed = []
     for old, new in mapping.items():
+        metadata=folder/(old+'.source-metadata.zip')
+        if metadata.exists():
+            target=folder/(new+'.source-metadata.zip')
+            if target.exists():raise FileExistsError('元数据包目标已存在，未覆盖')
+            metadata.rename(target)
+            changed.append({'rename':[metadata.name,target.name]})
         record = folder / f'{old}.dji.json'
         if record.exists() and not (folder / f'{new}.dji.json').exists():
             record.rename(folder / f'{new}.dji.json')
@@ -243,6 +249,9 @@ def apply(folder, options):
         raise ValueError('还没有设好校准时间')
     if any(i.get('problem') for i in result['items']):
         raise ValueError('有文件会和已有文件重名，没有修改任何文件')
+    for item in result['items']:
+        if item['from']!=item['to'] and (folder/(item['from']+'.source-metadata.zip')).exists() and (folder/(item['to']+'.source-metadata.zip')).exists():
+            raise FileExistsError('元数据包目标已存在，没有修改任何文件')
     if not result['shift_seconds']:
         raise ValueError('时间没有变化')
     root = folder.parent

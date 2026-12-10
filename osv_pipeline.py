@@ -239,13 +239,15 @@ def process(owner, source, output, config, options):
         # Withhold final verification until the original is stable and final output checks pass.
         record.update(source=str(source), source_sha256=source_hash, source_state=source_state,
                       verified=False, osv_export=opts, version=3, video_copy=False)
+        record['metadata_preservation']=c.source_metadata.preserve(source,output,source_hash,info,owner.cancel)
+        record['source_metadata']=record['metadata_preservation']
         c.save_record(candidate_manifest, record)
         if c.file_state(source) != source_state or c.digest(source, owner.cancel) != source_hash:
             raise ValueError('处理期间 OSV 原片发生变化，拒绝标记完成')
         c.update_progress(owner, phase='核验最终全景成品', current_seconds=0, duration=duration)
         validate_panorama(info, candidate, owner.cancel, SIZES[opts['resolution']],
                           lambda seconds: c.update_progress(owner, current_seconds=seconds), mode=getattr(owner,'verification_mode','cpu'))
-        record.update(verified=True, output_sha256=c.digest(candidate, owner.cancel))
+        record.update(verified=True, source_probe=info, output_probe=c.probe(candidate,owner.cancel), output_sha256=c.digest(candidate, owner.cancel))
         manifest = publish(candidate, output, record, owner)
         if getattr(owner, 'write_source_marker', True):
             try: c.save_record(source.with_suffix(source.suffix+'.dji.json'), record)
