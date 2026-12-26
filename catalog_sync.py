@@ -29,7 +29,7 @@ import threading
 import time
 import uuid
 
-from upload_manager import Ledger, SCHEMA, media_catalog, now, remote
+from upload_manager import Ledger, SCHEMA, media_catalog, merge_observation, now, rank, remote
 
 ID = re.compile('[0-9a-f]{32}')
 LIMIT = 1 << 30
@@ -311,14 +311,20 @@ def identities(c,src,m):
         if not isinstance(fid,str) or not fid or digest and not re.fullmatch('[a-fA-F0-9]{64}',digest):
             raise ValueError('文件标识错误')
         digest=digest.lower() if digest else None
-        found = digest and c.execute('SELECT * FROM files WHERE role=? AND sha256=? COLLATE NOCASE ORDER BY id LIMIT 1',(role,digest)).fetchone()
         candidates=[fid,*sorted(aliases.get(fid,()))]
+        matches={}
+        if digest:
+            matches={r['id']:r for r in c.execute(
+                'SELECT * FROM files WHERE role=? AND sha256=? COLLATE NOCASE',(role,digest))}
         for key in candidates:
-            if found:
-                break
-            found=c.execute('SELECT * FROM files WHERE id=? AND role=? AND (sha256 IS NULL OR ? IS NULL OR sha256=? COLLATE NOCASE)',
-                            (resolve(redirects,key),role,digest,digest)).fetchone()
-        if not found:
+            live=c.execute('SELECT * FROM files WHERE id=? AND role=? AND (sha256 IS NULL OR ? IS NULL OR sha256=? COLLATE NOCASE)',
+                           (resolve(redirects,key),role,digest,digest)).fetchone()
+            if live:
+                matches[live['id']]=live
+                if not digest:
+                    break
+        if not matches:
+            found=None
             for path,n in src.execute('SELECT path,coalesce(size,?) FROM locations WHERE file_id=? ORDER BY path',(size,fid)):
                 marker=src.execute('SELECT volume_id,relative_path FROM location_volumes WHERE path=?',(path,)).fetchone()
                 if marker:
@@ -334,18 +340,29 @@ def identities(c,src,m):
                     (scoped(path,m),n,role,digest,digest)).fetchone()
                 if found:
                     break
-        target=fid
-        if found:
-            target=found['id']
-            def prefer(a,b):
-                return min(a,b) if a and b else a or b
-            c.execute('UPDATE files SET sha256=?,bytes=?,camera_name=?,recorded=?,first_seen=? WHERE id=?',
-                      (digest or found['sha256'],prefer(size,found['bytes']),prefer(camera,found['camera_name']),
-                       prefer(recorded,found['recorded']),min(first,found['first_seen']),target))
+            if found:
+                matches[found['id']]=found
+        # Include the incoming live id in the election even on a fresh peer.
+        # An occupied, incompatible id must never displace a local record.
+        # Older catalogues could choose opposite winners. Allow a smaller
+        # incoming id to become live again only within its compatible group.
+        if fid in redirects and resolve(redirects,fid) in matches and fid < min(matches):
+            c.execute('DELETE FROM file_redirects WHERE old_id=?',(fid,))
+            del redirects[fid]
+        occupied=fid in redirects or c.execute('SELECT 1 FROM files WHERE id=?',(fid,)).fetchone()
+        if not occupied and (not matches or fid < min(matches)):
+            target=fid
+        elif matches:
+            target=min(matches)
         else:
-            if fid in redirects or c.execute('SELECT 1 FROM files WHERE id=?',(fid,)).fetchone():
-                target=hashlib.sha256(repr((fid,role,digest)).encode()).hexdigest()[:32]
+            target=hashlib.sha256(repr((fid,role,digest)).encode()).hexdigest()[:32]
+        if target in matches:
+            Ledger.merge_fields(c,matches[target],row)
+        else:
             c.execute('INSERT INTO files VALUES(?,?,?,?,?,?,?)',(target,role,digest,size,camera,recorded,first))
+        for duplicate in sorted(matches.keys()-{target}):
+            Ledger.merge_identity(c,duplicate,target)
+            redirects[duplicate]=target
         ids[fid]=target
         for key in candidates:
             if key!=target and key not in redirects and not c.execute('SELECT 1 FROM files WHERE id=?',(key,)).fetchone():
@@ -354,25 +371,8 @@ def identities(c,src,m):
     for old in other:
         if resolve(other,old) in ids:
             ids.setdefault(old,ids[resolve(other,old)])
-    return ids
-
-
-def rank(table,row):
-    if table=='timeline':
-        t=json.loads(row['payload'])
-        quality=(bool(t.get('duration_seconds')),bool(t.get('timezone')))
-    elif table=='locations':
-        quality=row['availability']!='unknown'
-    elif table=='metadata_archives':
-        quality=row['observation_state']=='archive_verified'
-    else:
-        quality=row.get('state') in ('cloud_verified','hash_verified')
-    stamp=next((row.get(k) for k in ('last_checked','checked_at','observed_at','created_at') if row.get(k)),None)
-    try:
-        stamp=dt.datetime.fromisoformat(stamp.replace('Z','+00:00')).timestamp() if stamp else 0
-    except ValueError:
-        stamp=0
-    return quality,stamp,repr(sorted(row.items()))
+    # A later row can retire an earlier target in the same snapshot.
+    return {key:resolve(redirects,value) for key,value in ids.items()}
 
 
 def combine(c,src,m,own):
@@ -385,9 +385,8 @@ def combine(c,src,m,own):
             cols.remove('id')
             pk=cols
         names=','.join(cols)
-        where=' AND '.join(k+'=?' for k in pk)
         insert=f"INSERT INTO {table}({names}) VALUES({','.join('?' for _ in cols)})"
-        mutable=table in ('locations','timeline','validation','cloud_inventory','cloud_groups','metadata_archives')
+        mutable=table in ('locations','timeline','validation','cloud_inventory','cloud_groups','metadata_archives','local_removals','location_volumes')
         for raw in src.execute(f'SELECT {names} FROM {table}'):
             r=dict(raw)
             for k in ('file_id','source_id','output_id'):
@@ -425,16 +424,10 @@ def combine(c,src,m,own):
                 rank(table,r)
             if table=='locations' and not isinstance(r['name'],str):
                 raise ValueError('文件名错误')
-            key=tuple(r[k] for k in pk)
-            if not mutable and table!='upload_events':
+            if mutable or table=='upload_events':
+                merge_observation(c,table,r,pk)
+            else:
                 c.execute(insert+' ON CONFLICT DO NOTHING',tuple(r.values()))
-                continue
-            existing=c.execute(f'SELECT * FROM {table} WHERE {where}',key).fetchone()
-            if not existing:
-                c.execute(insert,tuple(r.values()))
-            elif mutable and rank(table,r)>rank(table,dict(existing)):
-                sets=','.join(k+'=?' for k in cols)
-                c.execute(f'UPDATE {table} SET {sets} WHERE {where}',tuple(r.values())+key)
     c.execute('''UPDATE upload_batches SET state=(SELECT state FROM upload_events
         WHERE batch_id=upload_batches.id ORDER BY julianday(at) DESC,state DESC,evidence_id DESC LIMIT 1)
         WHERE EXISTS(SELECT 1 FROM upload_events WHERE batch_id=upload_batches.id)''')

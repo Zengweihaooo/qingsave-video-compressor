@@ -167,7 +167,128 @@ class Exchange(unittest.TestCase):
             self.assertEqual(s.catalog_health(ledger)['missing_duration'],0)
             self.assertEqual(s.merge(ledger,self.root)['skipped'],1)
             self.assertEqual(len(list((ledger.data_dir/'backups').glob('pre-sync-*'))),1)
-        self.assertEqual(self.rows(self.b,"SELECT canonical_id FROM file_redirects WHERE old_id='first'"),[(b,)])
+        self.assertEqual(self.rows(self.b,"SELECT canonical_id FROM file_redirects WHERE old_id='first'"),[(min(a,b),)])
+
+    def test_late_hash_roundtrip(self):
+        old=self.clip(self.a,None,'old.mp4','compressed')
+        self.a.register_cloud('folder',[dict(name='old.mp4',size=20)],'cloud_verified','receipt',1,20)
+        s.publish(self.a,self.root)
+        self.assertEqual(s.merge(self.b,self.root)['merged'],1)
+        new=self.clip(self.b,'a','new.mp4','compressed')
+        self.assertNotEqual(old,new)
+        source=self.clip(self.b,'b','source.mp4')
+        with closing(self.b.connect()) as c,c:
+            for oid in (old,new):
+                eid=self.b.evidence(c,'fixture',oid,{})
+                c.execute('INSERT INTO links VALUES(?,?,?)',(source,oid,eid))
+        self.clip(self.a,'a','old.mp4','compressed')
+        for sender,receiver in ((self.a,self.b),(self.b,self.a)):
+            s.publish(sender,self.root)
+            self.assertEqual(s.merge(receiver,self.root)['merged'],1)
+            target=min(old,new)
+            self.assertEqual(self.rows(receiver,"SELECT id,sha256 FROM files WHERE role='compressed'"),[(target,'a'*64)])
+            self.assertEqual(self.rows(receiver,'SELECT old_id,canonical_id FROM file_redirects'),[(max(old,new),target)])
+            self.assertEqual(self.rows(receiver,'SELECT output_id FROM links'),[(target,)]*2)
+            self.assertEqual(self.rows(receiver,'SELECT file_id FROM cloud_items'),[(target,)])
+            self.assertEqual(receiver.rows()[0]['cloud_state'],'cloud_verified')
+            self.assertEqual(self.rows(receiver,"SELECT name FROM locations JOIN files ON files.id=file_id WHERE role='compressed' ORDER BY name"),
+                             [('new.mp4',),('old.mp4',)])
+            self.assertFalse(self.rows(receiver,'PRAGMA foreign_key_check'))
+
+    def test_three_devices_late_alias_both_orders(self):
+        # A's first generation still lives on C when A publishes a redirect.
+        old=self.clip(self.a,None,'old.mp4')
+        s.publish(self.a,self.root)
+        third=Ledger(self.base/'third')
+        for ledger in (self.b,third):
+            self.assertEqual(s.merge(ledger,self.root)['merged'],1)
+        b=self.clip(self.b,'a','b.mp4')
+        d=self.clip(third,'a','third.mp4')
+        with closing(self.a.connect()) as c,c:
+            first='0'*32
+            c.execute("INSERT INTO files VALUES(?,'original',?,20,NULL,NULL,?)",(first,'a'*64,s.now()))
+        self.assertEqual(self.clip(self.a,'a','old.mp4'),first)
+        for ledger in (self.a,self.b,third):
+            s.publish(ledger,ledger.data_dir/'out')
+        for dest,order in ((self.b,(self.a,third)),(third,(self.b,self.a))):
+            for peer in order:
+                self.assertEqual(s.merge(dest,peer.data_dir/'out')['merged'],1)
+            self.assertEqual(self.rows(dest,'SELECT id FROM files'),[(first,)])
+            self.assertCountEqual(self.rows(dest,'SELECT old_id,canonical_id FROM file_redirects'),
+                                  [(key,first) for key in (old,b,d)])
+            self.assertEqual(self.rows(dest,'SELECT name FROM locations ORDER BY name'),
+                             [('b.mp4',),('old.mp4',),('third.mp4',)])
+
+    def test_either_device_hashes_first(self):
+        for first in (0,1):
+            root=self.base/str(first)
+            peers=[Ledger(root/name) for name in ('a','b')]
+            paths=['a.mp4','b.mp4']
+            for i,peer in enumerate(peers):
+                with closing(peer.connect()) as c,c:
+                    c.execute("INSERT INTO files VALUES(?,'original',NULL,20,NULL,NULL,'2026-01-01')",(str(i)*32,))
+                    c.execute("INSERT INTO locations(file_id,path,name) VALUES(?,?,?)",(str(i)*32,paths[i],paths[i]))
+                s.publish(peer,root/'exchange')
+            for i in (first,1-first):
+                self.assertEqual(s.merge(peers[i],root/'exchange')['merged'],1)
+                self.clip(peers[i],'a',paths[i])
+                s.publish(peers[i],root/'exchange')
+            self.assertEqual(s.merge(peers[first],root/'exchange')['merged'],1)
+            for peer in peers:
+                self.assertEqual(self.rows(peer,'SELECT id,sha256 FROM files'),[('0'*32,'a'*64)])
+                self.assertEqual(self.rows(peer,'SELECT old_id,canonical_id FROM file_redirects'),[('1'*32,'0'*32)])
+                self.assertEqual(self.rows(peer,'SELECT name FROM locations ORDER BY name'),[('a.mp4',),('b.mp4',)])
+
+    def test_opposite_legacy_redirects(self):
+        a,b=self.clip(self.a),self.clip(self.b)
+        for ledger,old,live in ((self.a,b,a),(self.b,a,b)):
+            with closing(ledger.connect()) as c,c:
+                c.execute('INSERT INTO file_redirects VALUES(?,?,?)',(old,live,s.now()))
+            s.publish(ledger,self.root)
+        for ledger in (self.a,self.b):
+            self.assertEqual(s.merge(ledger,self.root)['merged'],1)
+            self.assertEqual(self.rows(ledger,'SELECT id FROM files'),[(min(a,b),)])
+            self.assertEqual(self.rows(ledger,'SELECT old_id,canonical_id FROM file_redirects'),[(max(a,b),min(a,b))])
+
+    def test_incompatible_live_alias(self):
+        other=self.clip(self.b,'b','other.mp4')
+        target=self.clip(self.b,'a','target.mp4')
+        src=self.clip(self.a)
+        with closing(self.a.connect()) as c,c:
+            c.execute('INSERT INTO file_redirects VALUES(?,?,?)',(other,src,s.now()))
+        s.publish(self.a,self.root)
+        self.assertEqual(s.merge(self.b,self.root)['merged'],1)
+        self.assertEqual(self.rows(self.b,'SELECT id,sha256 FROM files ORDER BY sha256'),
+                         [(min(target,src),'a'*64),(other,'b'*64)])
+
+    def test_local_hash_collision_preserves_observations(self):
+        old=self.clip(self.a,None,'old.mp4','compressed')
+        new=self.clip(self.a,'a','new.mp4','compressed')
+        target=min(old,new)
+        with closing(self.a.connect()) as c,c:
+            eid=self.a.evidence(c,'fixture','duplicate',{})
+            c.execute("INSERT INTO location_volumes VALUES('shared',?,'clip')",('a'*32,))
+            for i,key in enumerate(sorted((old,new))):
+                stamp='2026-01-0'+str(i+1)
+                c.execute("INSERT INTO locations VALUES(?,'shared','clip',NULL,'present',20,1,?)",(key,stamp))
+                c.execute("INSERT INTO local_removals VALUES('gone',?,?,?,20)",(key,eid,stamp))
+                state='archive_verified' if i else 'unknown'
+                c.execute("""INSERT INTO metadata_archives VALUES(?,?,'archive','archive',NULL,NULL,NULL,
+                             1,NULL,?,'2026-01-01',NULL)""",(key,eid,state))
+                c.execute("INSERT INTO timeline VALUES(?,?,?,?)",(key,json.dumps(dict(duration_seconds=i)),eid,stamp))
+                s.media_catalog.ingest(c,key,eid,{},stamp,'fixture')
+                c.execute("INSERT INTO cloud_groups VALUES(?,?,'queued',1,20,NULL,NULL,?,?)",(key,key,eid,stamp))
+                c.execute("INSERT INTO cloud_items VALUES(?,?,'clip',20)",(key,key))
+            self.assertEqual(self.a.file(c,'old.mp4','compressed','A'*64),target)
+            self.assertEqual(tuple(c.execute('SELECT id,sha256 FROM files').fetchone()),(target,'a'*64))
+            for table,column,expected in (
+                ('local_removals','removed_at',stamp),('metadata_archives','observation_state','archive_verified'),
+                ('timeline','payload',json.dumps(dict(duration_seconds=1))),('location_volumes','relative_path','clip')):
+                self.assertEqual([r[0] for r in c.execute(f'SELECT {column} FROM {table}')],[expected])
+            self.assertEqual(c.execute("SELECT last_checked FROM locations WHERE path='shared'").fetchone()[0],stamp)
+            for table in ('media_probes','cloud_items'):
+                self.assertEqual([r[0] for r in c.execute(f'SELECT file_id FROM {table}')],[target,target])
+            self.assertFalse(c.execute('PRAGMA foreign_key_check').fetchall())
 
     def test_order_and_conflicts(self):
         self.clip(self.a,'a')
@@ -292,9 +413,11 @@ class Exchange(unittest.TestCase):
         self.assertFalse(self.b.rows())
 
     def test_event_collision_and_links(self):
+        pairs=[]
         for i,ledger in enumerate((self.a,self.b)):
             fid=self.clip(ledger)
             oid=self.clip(ledger,'b','out.mp4','compressed')
+            pairs.append((fid,oid))
             with ledger.connect() as c:
                 eid=ledger.evidence(c,'fixture',str(i),{})
                 c.execute("INSERT INTO upload_batches VALUES(?,?,'folder','queued','{}')",(str(i),s.now()))
@@ -304,6 +427,7 @@ class Exchange(unittest.TestCase):
                 c.execute("INSERT INTO metadata_archives VALUES(?,?,'archive','archive',NULL,NULL,NULL,1,NULL,'archive_verified',?,NULL)",(oid,eid,s.now()))
         s.publish(self.a,self.root)
         self.assertEqual(s.merge(self.b,self.root)['merged'],1)
+        fid,oid=map(min,zip(*pairs))
         self.assertEqual(self.rows(self.b,'SELECT distinct source_id,output_id FROM links'),[(fid,oid)])
         self.assertEqual(self.rows(self.b,'SELECT distinct output_id FROM metadata_archives'),[(oid,)])
         self.assertEqual(self.rows(self.b,'SELECT distinct file_id FROM local_removals'),[(fid,)])

@@ -64,6 +64,38 @@ def digest(path):
     return h.hexdigest()
 
 
+def rank(table,row):
+    if table=='timeline':
+        t=json.loads(row['payload'])
+        quality=(bool(t.get('duration_seconds')),bool(t.get('timezone')))
+    elif table=='locations':
+        quality=row['availability']!='unknown'
+    elif table=='metadata_archives':
+        quality=row['observation_state']=='archive_verified'
+    else:
+        quality=row.get('state') in ('cloud_verified','hash_verified')
+    stamp=next((row.get(k) for k in ('last_checked','checked_at','observed_at','created_at','removed_at') if row.get(k)),None)
+    try:
+        stamp=dt.datetime.fromisoformat(stamp.replace('Z','+00:00')).timestamp() if stamp else 0
+    except ValueError:
+        stamp=0
+    return quality,stamp,repr(sorted(row.items()))
+
+
+def merge_observation(c, table, row, keys):
+    """Keep the same best observation for local rekeys and peer imports."""
+    where=' AND '.join(k+'=?' for k in keys)
+    key=tuple(row[k] for k in keys)
+    existing=c.execute(f'SELECT * FROM {table} WHERE {where}',key).fetchone()
+    if not existing:
+        names=','.join(row)
+        params=','.join('?' for _ in row)
+        c.execute(f'INSERT INTO {table}({names}) VALUES({params})',tuple(row.values()))
+    elif table!='upload_events' and rank(table,row)>rank(table,dict(existing)):
+        sets=','.join(k+'=?' for k in row)
+        c.execute(f'UPDATE {table} SET {sets} WHERE {where}',tuple(row.values())+key)
+
+
 def cloud_status(observations):
     if any(x['state']=='cloud_verified' for x in observations):
         return 'cloud_verified'
@@ -152,43 +184,67 @@ class Ledger:
         c.execute('INSERT OR IGNORE INTO evidence VALUES(?,?,?,?,?)', (key, kind, reference, now(), text))
         return key
 
-    def merge_identity(self, c, old_id, canonical_id):
-        if old_id==canonical_id:
+    @staticmethod
+    def merge_identity(c, old_id, canonical_id):
+        if old_id == canonical_id:
             return
-        c.execute('INSERT OR IGNORE INTO locations SELECT ?,path,name,volume,availability,size,mtime_ns,last_checked FROM locations WHERE file_id=?',(canonical_id,old_id))
-        c.execute('DELETE FROM locations WHERE file_id=?',(old_id,))
+        old, target = (c.execute('SELECT * FROM files WHERE id=?',(key,)).fetchone()
+                       for key in (old_id, canonical_id))
+        if old['role'] != target['role'] or (old['sha256'] is not None and target['sha256'] is not None
+                and old['sha256'].lower() != target['sha256'].lower()):
+            raise ValueError('文件角色或哈希冲突')
+        Ledger.merge_fields(c, target, old)
+
+        # Only these keys can collide when the file id changes. Compare both
+        # observations under the new id, just as when importing a snapshot.
+        for table, field, keys in (
+            ('locations','file_id',('path',)),
+            ('timeline','file_id',()),
+            ('metadata_archives','output_id',('evidence_id','path','observed_at')),
+            ('local_removals','file_id',('path','evidence_id')),
+        ):
+            c.execute(f'UPDATE OR IGNORE {table} SET {field}=? WHERE {field}=?',(canonical_id,old_id))
+            for row in c.execute(f'SELECT * FROM {table} WHERE {field}=?',(old_id,)).fetchall():
+                incoming = dict(row)
+                incoming[field] = canonical_id
+                merge_observation(c,table,incoming,(field,*keys))
+            c.execute(f'DELETE FROM {table} WHERE {field}=?',(old_id,))
         for link in c.execute('SELECT * FROM links WHERE source_id=? OR output_id=?',(old_id,old_id)).fetchall():
             c.execute('INSERT OR IGNORE INTO links VALUES(?,?,?)',(canonical_id if link['source_id']==old_id else link['source_id'],canonical_id if link['output_id']==old_id else link['output_id'],link['evidence_id']))
         c.execute('DELETE FROM links WHERE source_id=? OR output_id=?',(old_id,old_id))
-        c.execute('UPDATE validation SET file_id=? WHERE file_id=?',(canonical_id,old_id))
-        c.execute('UPDATE cloud_items SET file_id=? WHERE file_id=?',(canonical_id,old_id))
-        c.execute('INSERT OR IGNORE INTO timeline SELECT ?,payload,evidence_id,checked_at FROM timeline WHERE file_id=?',(canonical_id,old_id))
-        c.execute('DELETE FROM timeline WHERE file_id=?',(old_id,))
-        c.execute('UPDATE media_probes SET file_id=? WHERE file_id=?',(canonical_id,old_id))
-        c.execute('UPDATE metadata_archives SET output_id=? WHERE output_id=?',(canonical_id,old_id))
-        c.execute('UPDATE local_removals SET file_id=? WHERE file_id=?',(canonical_id,old_id))
-        old=c.execute('SELECT camera_name FROM files WHERE id=?',(old_id,)).fetchone()
-        if old:
-            c.execute('UPDATE files SET camera_name=COALESCE(camera_name,?) WHERE id=?',(old[0],canonical_id))
+        # Volume markers are keyed only by path. These other primary keys
+        # also exclude file_id, so reassigning them retains every observation.
+        for table in ('validation','cloud_items','media_probes'):
+            c.execute(f'UPDATE {table} SET file_id=? WHERE file_id=?',(canonical_id,old_id))
+        c.execute('UPDATE file_redirects SET canonical_id=? WHERE canonical_id=?',(canonical_id,old_id))
         c.execute('INSERT OR REPLACE INTO file_redirects VALUES(?,?,?)',(old_id,canonical_id,now()))
         c.execute('DELETE FROM files WHERE id=?',(old_id,))
+
+    @staticmethod
+    def merge_fields(c, target, incoming):
+        def prefer(key):
+            return min((v for v in (target[key], incoming[key]) if v is not None), default=None)
+        digest = target['sha256'] or incoming['sha256']
+        c.execute('UPDATE files SET sha256=?,bytes=?,camera_name=?,recorded=?,first_seen=? WHERE id=?',
+                  (digest.lower() if digest else None,prefer('bytes'),prefer('camera_name'),
+                   prefer('recorded'),prefer('first_seen'),target['id']))
 
     def file(self, c, path, role, sha=None, size=None, camera=None):
         path = str(path)
         if role=='original' and not camera and re.match(r'^(CAM|DJI)_\d',recorded_path(path).name,re.I):
             camera=recorded_path(path).name
-        if sha and not re.fullmatch('[a-fA-F0-9]{64}', sha):
-            sha = None
-        row = c.execute('SELECT * FROM files WHERE role=? AND sha256=?', (role, sha)).fetchone() if sha else None
-        if row is None:
-            previous = c.execute('SELECT f.* FROM files f JOIN locations l ON l.file_id=f.id WHERE l.path=? AND f.role=? ORDER BY l.last_checked DESC', (path, role)).fetchall()
-            row = next((r for r in previous if not sha or not r['sha256'] or r['sha256'] == sha), None)
-        if row and sha:
-            duplicates=c.execute('SELECT f.* FROM files f JOIN locations l ON l.file_id=f.id WHERE l.path=? AND f.role=? AND f.id!=?',(path,role,row['id'])).fetchall()
-            for duplicate in duplicates:
-                if not duplicate['sha256'] or duplicate['sha256']==sha:
-                    self.merge_identity(c,duplicate['id'],row['id'])
-        fid = row['id'] if row else uuid.uuid4().hex
+        sha = sha.lower() if sha and re.fullmatch('[a-fA-F0-9]{64}', sha) else None
+        previous = c.execute("""SELECT f.id,f.sha256 FROM files f JOIN locations l ON l.file_id=f.id
+            WHERE l.path=? AND f.role=? ORDER BY l.last_checked DESC,f.id""",(path,role)).fetchall()
+        if sha:
+            matches = {r['id'] for r in previous if r['sha256'] is None or r['sha256'].lower()==sha}
+            matches.update(r[0] for r in c.execute(
+                'SELECT id FROM files WHERE role=? AND sha256=? COLLATE NOCASE',(role,sha)))
+            fid = min(matches) if matches else uuid.uuid4().hex
+            for duplicate in sorted(matches - {fid}):
+                self.merge_identity(c,duplicate,fid)
+        else:
+            fid = previous[0]['id'] if previous else uuid.uuid4().hex
         stamp = re.search(r'(20\d{6})_?(\d{6})', recorded_path(path).name)
         recorded = stamp[1] + '_' + stamp[2] if stamp else None
         c.execute('INSERT OR IGNORE INTO files VALUES(?,?,?,?,?,?,?)', (fid, role, sha, size, camera, recorded, now()))
