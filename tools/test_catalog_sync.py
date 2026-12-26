@@ -607,6 +607,151 @@ class Exchange(unittest.TestCase):
         self.assertFalse(self.rows(self.b,"SELECT 1 FROM settings WHERE key='rollback'"))
         self.assertEqual(s.merge(self.b,self.root)['merged'],1)
 
+    def fake_sftp(self):
+        """Keep remote bytes between batches, including a failed transfer."""
+        self.root.mkdir(exist_ok=True)
+        self.trace=[]
+        self.interrupt=None
+        self.conf=dict(host='fixture',folder='exchange',identity=str(self.base/'key'))
+        self.counts=dict(published=0,merged=0,skipped=0,errors=0)
+
+        def run(args,*,input,cwd,timeout,creationflags,**kwargs):
+            self.assertIn('-oServerAliveInterval=10',args)
+            self.assertIn('-oServerAliveCountMax=2',args)
+            self.assertEqual(creationflags,getattr(s.subprocess,'CREATE_NO_WINDOW',0))
+            remote_dir=self.root
+            lines=[]
+            for cmd in input.decode().splitlines():
+                self.trace.append((cmd,timeout))
+                op,arg,*rest=cmd.split()
+                path=remote_dir/arg
+                if op=='cd':
+                    remote_dir=self.root if arg=='exchange' else path
+                elif op=='mkdir':
+                    path.mkdir()
+                elif op=='ls':
+                    for child in remote_dir.iterdir():
+                        kind='d' if child.is_dir() else '-'
+                        lines.append(f'{kind}rw------- 1 1 1 {child.stat().st_size} Jan 01 00:00 {child.name}')
+                elif op in ('put','reput','get','reget'):
+                    if op.endswith('put'):
+                        src,dst=Path(cwd)/arg,remote_dir/rest[0]
+                    else:
+                        src,dst=path,Path(cwd)/rest[0]
+                    prefix=dst.read_bytes() if op.startswith('re') else b''
+                    data=src.read_bytes()
+                    if self.interrupt==op+' '+src.name:
+                        self.interrupt=None
+                        dst.write_bytes(data[:len(data)//2])
+                        return SimpleNamespace(returncode=1)
+                    dst.write_bytes(prefix+data[len(prefix):])
+                elif op=='rename':
+                    path.replace(remote_dir/rest[0])
+                elif op=='-rm':
+                    path.unlink(missing_ok=True)
+                else:
+                    self.fail(cmd)
+            return SimpleNamespace(returncode=0,stdout='\n'.join(lines).encode())
+
+        mock=patch.object(s.subprocess,'run',run)
+        mock.start()
+        self.addCleanup(mock.stop)
+        return lambda:s.sftp_sync(self.a,self.conf,self.counts)
+
+    def test_sftp_slow_transfer(self):
+        sync=self.fake_sftp()
+        publish=s.publish
+        def large(ledger,cache):
+            publish(ledger,cache)
+            folder=cache/self.peer.name
+            with (folder/s.CAT).open('ab') as f:
+                f.truncate(16<<20)
+            s.save(folder/s.META,dict(s.metadata(folder),bytes=16<<20,sha256=s.sha(folder/s.CAT)))
+        with patch.object(s,'publish',large):
+            sync()
+        limit=next(t for cmd,t in self.trace if cmd.startswith('put '+s.CAT))
+        self.assertGreater(limit,(16<<20)/(37*1024))
+        self.assertLessEqual(dict(self.trace)['ls -lan'],90)
+        self.assertLessEqual(s.sftp_timeout(s.LIMIT),4*3600)
+
+    def test_sftp_interrupted_publish(self):
+        sync=self.fake_sftp()
+        (self.a.data_dir/s.RULES).write_bytes(b'{}')
+        self.interrupt='put '+s.CAT
+        with self.assertRaises(OSError):
+            sync()
+        self.assertEqual(self.counts['published'],0)
+        self.assertFalse((self.peer/s.META).exists())
+        self.assertFalse(any((self.a.data_dir/'catalog-cache').glob('*.sent')))
+        partial,=self.peer.glob('*.tmp')
+        sync()
+        commands=[cmd for cmd,_ in self.trace]
+        self.assertIn(f'reput {s.CAT} {self.peer.name}/{partial.name}',commands)
+        self.assertEqual([cmd.split('/')[-1] for cmd in commands if cmd.startswith('rename ')],
+                         [s.CAT,s.RULES,s.META])
+        self.assertEqual(s.sha(self.peer/s.CAT),s.metadata(self.peer)['sha256'])
+        self.assertEqual(self.counts['published'],1)
+
+    def test_sftp_changed_and_cleanup(self):
+        self.clip(self.b)
+        s.publish(self.b,self.root)
+        sync=self.fake_sftp()
+        self.peer.mkdir()
+        old='a'*32+'.tmp'
+        other=self.root/s.identity(self.b)['device_id']/old
+        keep=[other,self.peer/('prefix '+old),self.peer/(old+'.bak'),
+              self.peer/('a'*64+'.tmp'),self.peer/('qingsave-'+'g'*64+'.tmp')]
+        for path in [*keep,self.peer/old]:
+            path.write_bytes(b'keep')
+        self.interrupt='put '+s.CAT
+        with self.assertRaises(OSError):
+            sync()
+        self.assertTrue((self.peer/old).exists())
+        first,=set(self.peer.glob('qingsave-*.tmp'))-set(keep)
+        self.clip(self.a,'b','new.mp4')
+        sync()
+        self.assertFalse(first.exists())
+        self.assertFalse((self.peer/old).exists())
+        self.assertTrue(all(path.read_bytes()==b'keep' for path in keep))
+        commands=[cmd for cmd,_ in self.trace]
+        self.assertEqual(len({cmd for cmd in commands if cmd.startswith('put '+s.CAT)}),2)
+        self.assertGreater(commands.index(f'-rm {self.peer.name}/{old}'),
+                           next(i for i,c in enumerate(commands) if c.endswith('/'+s.META) and c.startswith('rename ')))
+
+    def test_sftp_partial_sizes(self):
+        sync=self.fake_sftp()
+        for digest,case in zip('abc',('large','full','corrupt')):
+            self.clip(self.a,digest,case+'.mp4')
+            self.interrupt='put '+s.META
+            with self.assertRaises(OSError):
+                sync()
+            local,=(self.a.data_dir/'catalog-cache').glob('*/'+self.peer.name+'/'+s.CAT)
+            partial=self.peer/('qingsave-'+s.sha(local)+'.tmp')
+            if case=='large':
+                partial.write_bytes(local.read_bytes()+b'x')
+            if case=='corrupt':
+                partial.write_bytes(b'x'*local.stat().st_size)
+            self.trace.clear()
+            sync()
+            self.assertEqual(any(c.startswith('put '+s.CAT) for c,_ in self.trace),case!='full')
+            self.assertEqual(s.sha(self.peer/s.CAT),s.metadata(self.peer)['sha256'])
+
+    def test_sftp_reget_checks_hash(self):
+        self.clip(self.b)
+        s.publish(self.b,self.root)
+        sync=self.fake_sftp()
+        self.interrupt='get '+s.CAT
+        sync()
+        self.assertFalse(self.a.rows())
+        partial,=(self.a.data_dir/'catalog-cache').glob('*/*/*.part')
+        partial.write_bytes(b'bad')
+        sync()
+        self.assertTrue(any(c.startswith('reget ') for c,_ in self.trace))
+        self.assertFalse(self.a.rows())
+        self.assertFalse(partial.exists())
+        sync()
+        self.assertEqual(len(self.a.rows()),1)
+
     @unittest.skipIf(os.name=='nt','POSIX executable fixture')
     def test_sftp(self):
         exe=self.base/'sftp'
