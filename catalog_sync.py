@@ -447,7 +447,7 @@ def merge(ledger,exchange):
     if not root.exists():
         return result
     for folder in sorted(root.iterdir()):
-        if folder.name==own:
+        if folder.name==own or folder.name.startswith('._') or folder.name in ('.DS_Store','Thumbs.db','desktop.ini'):
             continue
         key='sync:'+folder.name
         m=None
