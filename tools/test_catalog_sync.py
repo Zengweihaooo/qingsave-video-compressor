@@ -37,6 +37,23 @@ class Exchange(unittest.TestCase):
         with closing(ledger.connect()) as c:
             return [tuple(r) for r in c.execute(sql)]
 
+    def test_exchange_companions(self):
+        self.clip(self.a)
+        for ledger in (self.a,self.b):
+            s.publish(ledger,self.root)
+        extras=[self.root/('._'+s.identity(ledger)['device_id']) for ledger in (self.a,self.b)]
+        extras.extend(self.root/name for name in ('.DS_Store','Thumbs.db','desktop.ini'))
+        extras.extend(self.peer/('._'+name) for name in (s.META,s.CAT,s.RULES))
+        for path in extras:
+            path.write_bytes(b'ignored')
+        self.assertEqual(s.merge(self.b,self.root),dict(merged=1,skipped=0,errors=0))
+        self.assertEqual(self.rows(self.b,'SELECT count(*) FROM files'),[(1,)])
+        self.assertTrue(all(path.exists() for path in extras))
+
+    def test_invalid_device_directory(self):
+        (self.root/'bad-device').mkdir(parents=True)
+        self.assertEqual(s.merge(self.b,self.root)['errors'],1)
+
     def test_stale_portable_observations(self):
         old='2026-01-01T10:00:00+00:00'
         new='2026-01-01T12:00:00+01:00'
