@@ -38,10 +38,46 @@ CREATE TABLE IF NOT EXISTS metadata_archives(
  name TEXT NOT NULL,path TEXT NOT NULL,method TEXT,expected_sha256 TEXT,source_sha256 TEXT,
  declared_verified INTEGER NOT NULL,source_verified_at TEXT,observation_state TEXT NOT NULL,
  observed_at TEXT NOT NULL,error TEXT,PRIMARY KEY(output_id,evidence_id,path,observed_at));
+CREATE TABLE IF NOT EXISTS location_volumes(path TEXT PRIMARY KEY,volume_id TEXT NOT NULL,relative_path TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS evidence_reference ON evidence(kind,reference);
+CREATE INDEX IF NOT EXISTS removals_file ON local_removals(file_id,removed_at);
+CREATE INDEX IF NOT EXISTS validation_file ON validation(file_id,checked_at);
 CREATE TABLE IF NOT EXISTS catalog_dictionary(name TEXT PRIMARY KEY,description TEXT NOT NULL);
 '''
 
+# Pure SQL so standalone readers and read-only health checks use the same rule.
+# Only compare volume-relative paths for negative evidence, never for identity.
+EFFECTIVE_LOCATIONS='''
+WITH observations AS (
+ SELECT rowid AS loc,file_id,replace(path,char(92),'/') AS path,availability,last_checked FROM locations
+ UNION ALL
+ SELECT NULL,file_id,replace(path,char(92),'/'),'deleted',removed_at FROM local_removals
+), unscoped AS (
+ SELECT *,CASE WHEN path LIKE 'qingsave://%/%/%'
+   THEN substr(platform_path,instr(platform_path,'/')+1) ELSE path END AS p
+ FROM (SELECT *,substr(path,length('qingsave://')+32+2) AS platform_path FROM observations)
+), keyed AS (
+ SELECT *,CASE
+   WHEN p GLOB '/Volumes/*/*' THEN substr(p,10+instr(substr(p,10),'/'))
+   WHEN p GLOB '[a-zA-Z]:/*' THEN substr(p,4)
+   ELSE p END AS relative
+ FROM unscoped
+), ranked AS (
+ SELECT loc,availability,coalesce(julianday(last_checked),-1) AS stamp,
+   max(CASE WHEN availability IN ('missing','deleted') THEN coalesce(julianday(last_checked),-1) END)
+     OVER (PARTITION BY file_id,p LIKE 'windows-desktop://%',relative) AS absent
+ FROM keyed
+)
+SELECT * FROM locations WHERE rowid IN (
+ SELECT loc FROM ranked WHERE loc IS NOT NULL AND
+ (availability!='present' OR absent IS NULL OR stamp>absent))
+'''
+
 VIEWS='''
+DROP VIEW IF EXISTS distinct_locations;
+DROP VIEW IF EXISTS effective_locations;
+CREATE VIEW effective_locations AS '''+EFFECTIVE_LOCATIONS+''';
+
 DROP VIEW IF EXISTS catalog_files;
 DROP VIEW IF EXISTS catalog_streams;
 DROP VIEW IF EXISTS catalog_tags;
@@ -80,7 +116,13 @@ CREATE VIEW catalog_locations AS
  CASE WHEN l.volume IS NOT NULL THEN replace(l.volume,'/Volumes/','') ELSE NULL END AS volume_label,
  'observation_at_last_checked_not_live_mount' AS availability_basis,
  (SELECT max(removed_at) FROM local_removals r WHERE r.file_id=l.file_id AND r.path=l.path) AS explicit_removed_at
- FROM locations l;
+ FROM effective_locations l;
+CREATE VIEW distinct_locations AS
+ SELECT l.* FROM catalog_locations l LEFT JOIN location_volumes v ON v.path=l.path
+ WHERE v.path IS NULL OR l.path=(
+   SELECT a.path FROM effective_locations a JOIN location_volumes b ON b.path=a.path
+   WHERE a.file_id=l.file_id AND b.volume_id=v.volume_id AND b.relative_path=v.relative_path
+   ORDER BY (a.availability='present') DESC,(a.path NOT LIKE 'qingsave:%') DESC,a.last_checked DESC,a.path LIMIT 1);
 CREATE VIEW catalog_cloud AS
  SELECT i.file_id,i.name,i.bytes,g.path AS cloud_folder,g.state,g.checked_at,g.expected_count,g.expected_bytes,
  g.observed_count,g.observed_bytes,g.evidence_id,e.reference,
@@ -116,20 +158,20 @@ CREATE VIEW catalog_files AS
  WHEN EXISTS(SELECT 1 FROM catalog_compression c WHERE c.output_id=f.id AND c.declared_verified=1) THEN 'verified_compression_record'
  WHEN EXISTS(SELECT 1 FROM catalog_compression c WHERE c.output_id=f.id AND c.queue_status='completed') THEN 'queue_reported_completed'
  WHEN f.role='compressed' THEN 'compressed_name_or_history_only'
- WHEN EXISTS(SELECT 1 FROM catalog_compression c WHERE c.source_id=f.id) OR EXISTS(SELECT 1 FROM evidence e WHERE e.kind='camera_import' AND json_extract(e.payload,'$.sha256')=f.sha256) THEN 'original_source_provenance'
+ WHEN EXISTS(SELECT 1 FROM catalog_compression c WHERE c.source_id=f.id) OR f.sha256 IN (SELECT json_extract(payload,'$.sha256') FROM evidence WHERE kind='camera_import') THEN 'original_source_provenance'
  ELSE 'unknown' END AS compression_state,
  CASE WHEN EXISTS(SELECT 1 FROM catalog_compression c WHERE c.output_id=f.id AND c.declared_verified=1) THEN 1
- WHEN EXISTS(SELECT 1 FROM catalog_compression c WHERE c.source_id=f.id) OR EXISTS(SELECT 1 FROM evidence e WHERE e.kind='camera_import' AND json_extract(e.payload,'$.sha256')=f.sha256) THEN 0 ELSE NULL END AS is_qingsave_compressed,
+ WHEN EXISTS(SELECT 1 FROM catalog_compression c WHERE c.source_id=f.id) OR f.sha256 IN (SELECT json_extract(payload,'$.sha256') FROM evidence WHERE kind='camera_import') THEN 0 ELSE NULL END AS is_qingsave_compressed,
  (SELECT max(c.video_copy) FROM catalog_compression c WHERE c.output_id=f.id AND c.declared_verified=1) AS video_copy,
  CASE WHEN EXISTS(SELECT 1 FROM catalog_compression c WHERE c.output_id=f.id AND c.declared_verified=1 AND c.video_copy=0) THEN 1 WHEN EXISTS(SELECT 1 FROM catalog_compression c WHERE c.output_id=f.id AND c.declared_verified=1 AND c.video_copy=1) THEN 0 ELSE NULL END AS video_transcoded,
  (SELECT state FROM validation WHERE file_id=f.id ORDER BY checked_at DESC LIMIT 1) AS latest_content_validation_state,
  (SELECT max(checked_at) FROM validation WHERE file_id=f.id) AS content_validation_checked_at,
  (SELECT json_group_array(DISTINCT source_id) FROM links WHERE output_id=f.id) AS source_ids_json,
  (SELECT json_group_array(DISTINCT output_id) FROM links WHERE source_id=f.id) AS output_ids_json,
- (SELECT json_group_array(path) FROM locations WHERE file_id=f.id AND path NOT LIKE 'windows-desktop:%') AS all_local_paths_json,
- (SELECT json_group_array(path) FROM locations WHERE file_id=f.id AND path NOT LIKE 'windows-desktop:%' AND availability='present') AS observed_present_paths_json,
- (SELECT max(last_checked) FROM locations WHERE file_id=f.id AND path NOT LIKE 'windows-desktop:%') AS local_last_checked,
- (SELECT count(*) FROM locations WHERE file_id=f.id AND path NOT LIKE 'windows-desktop:%' AND availability='present') AS observed_present_copy_count,
+ (SELECT json_group_array(path) FROM locations WHERE file_id=f.id AND path NOT LIKE 'windows-desktop:%' AND path NOT LIKE 'qingsave:%') AS all_local_paths_json,
+ (SELECT json_group_array(path) FROM effective_locations WHERE file_id=f.id AND path NOT LIKE 'windows-desktop:%' AND path NOT LIKE 'qingsave:%' AND availability='present') AS observed_present_paths_json,
+ (SELECT max(last_checked) FROM locations WHERE file_id=f.id AND path NOT LIKE 'windows-desktop:%' AND path NOT LIKE 'qingsave:%') AS local_last_checked,
+ (SELECT count(*) FROM effective_locations WHERE file_id=f.id AND path NOT LIKE 'windows-desktop:%' AND path NOT LIKE 'qingsave:%' AND availability='present') AS observed_present_copy_count,
  (SELECT count(*) FROM local_removals WHERE file_id=f.id) AS explicit_local_removal_events,
  (SELECT max(removed_at) FROM local_removals WHERE file_id=f.id) AS last_removed_at,
  (SELECT json_group_array(DISTINCT cloud_folder) FROM catalog_cloud WHERE file_id=f.id) AS cloud_paths_json,
@@ -176,16 +218,19 @@ CREATE VIEW IF NOT EXISTS catalog_places(file_id,place,label,path,state,observed
    WHERE s.key='windows_inventory_volumes'
  ), observations AS (
    SELECT reference AS path,json_extract(payload,'$.observed_at') AS stamp,
-          json_extract(payload,'$.basis') AS basis,json_extract(payload,'$.place') AS place
+          json_extract(payload,'$.basis') AS basis,json_extract(payload,'$.place') AS place,
+          row_number() OVER (PARTITION BY reference,json_extract(payload,'$.observed_at')
+                             ORDER BY recorded_at DESC,id) AS position
    FROM evidence WHERE kind='windows_inventory'
  )
- SELECT l.file_id,coalesce(o.place,json_extract(v.info,'$.place'),CASE WHEN l.path LIKE '/Volumes/%' THEN 'mac_drive' ELSE 'unknown' END),
+ SELECT l.file_id,coalesce(o.place,json_extract(v.info,'$.place'),CASE WHEN l.path LIKE 'qingsave://%/windows/%' THEN 'windows_desktop'
+     WHEN l.path LIKE '/Volumes/%' OR l.path LIKE 'qingsave://%/macos//Volumes/%' THEN 'mac_drive' ELSE 'unknown' END),
    coalesce(json_extract(v.info,'$.label'),l.volume_label,'unknown'),l.path,l.availability,l.last_checked,
    CASE WHEN l.availability='missing' THEN 'absent on scan'
         WHEN l.availability='deleted' THEN 'local cleanup'
         ELSE coalesce(o.basis,'filesystem observation') END
- FROM catalog_locations l LEFT JOIN volumes v ON v.volume=l.volume
- LEFT JOIN observations o ON o.path=l.path AND o.stamp=l.last_checked
+ FROM distinct_locations l LEFT JOIN volumes v ON v.volume=l.volume
+ LEFT JOIN observations o ON o.path=l.path AND o.stamp=l.last_checked AND o.position=1
  WHERE l.availability IN ('present','missing','deleted')
  AND (o.place IS NOT 'sd_card' OR NOT EXISTS (
    SELECT 1 FROM evidence e JOIN files f ON f.id=l.file_id
@@ -214,10 +259,11 @@ def initialize(c):
             cd=number(json.loads(r['raw_probe_json']).get('format',{}).get('duration'));den=cd or r['duration_seconds']
             c.execute('UPDATE media_probes SET container_duration_seconds=?,calculated_file_average_bitrate_bps=?,calculated_bitrate_duration_basis=? WHERE id=?',(cd,r['source_size']*8/den if r['source_size'] and den else None,'format_duration' if cd else ('primary_video_duration_fallback' if den else 'unknown'),r['id']))
     prior=c.execute("SELECT value FROM settings WHERE key='catalog_schema_version'").fetchone()
-    if not prior or prior[0]!='6':
+    if not prior or prior[0]!='7' or not c.execute("SELECT 1 FROM sqlite_master WHERE name='catalog_files' AND sql LIKE '%qingsave:%'").fetchone():
+        c.execute('DROP VIEW IF EXISTS catalog_places')
         for statement in VIEWS.split(';'):
             c.execute(statement)
-        c.execute("INSERT OR REPLACE INTO settings VALUES('catalog_schema_version','6')")
+        c.execute("INSERT OR REPLACE INTO settings VALUES('catalog_schema_version','7')")
     c.execute(PLACES)
     descriptions={
         'catalog_places':'Dated local, Windows, camera card and cloud evidence. Offline is not missing.',

@@ -184,3 +184,6 @@ python tools/selftest.py
 ## Windows 只读清单
 - windows_inventory.py 独立扫描，tools/import_windows_inventory.py 默认只预览，--apply 先调用 Ledger.backup 再在同一事务写入。命令见 docs/media-catalog.md。清单、缓存和备份含私有数据，不进仓库。
 - windows-desktop:// 是远端观测，禁止在本机探测、清理或用于上传。只有更新的完整卷扫描可判缺失。catalog_places 的 sd_card 只来自显式卡扫描，历史导入记录不能证明卡上仍有文件。回归用 tools/test_windows_inventory.py。
+
+## 记录同步
+- 见 [交换协议与健康检查](docs/catalog-sync.md)。仅同步元数据，绝不发送视频。远端路径仅作观察，不能参与本机文件操作。离线回归用 `python tools/test_catalog_sync.py`。

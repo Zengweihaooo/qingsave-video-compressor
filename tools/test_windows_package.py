@@ -10,7 +10,7 @@ import video_timeline as timeline
 spec=importlib.util.spec_from_file_location('windows_builder',Path(__file__).with_name('build-windows.py'));builder=importlib.util.module_from_spec(spec);spec.loader.exec_module(builder)
 class PackageTest(unittest.TestCase):
  def test_required_new_modules_pages_and_data_are_packaged(self):
-  for name in ['media_catalog.py','upload_manager.py','video_timeline.py','source_metadata.py','video_repair.py','上传管理.html']:self.assertIn(name,builder.APP_FILES)
+  for name in ['catalog_sync.py','media_catalog.py','upload_manager.py','video_timeline.py','source_metadata.py','video_repair.py','上传管理.html']:self.assertIn(name,builder.APP_FILES)
   self.assertIn('docs',builder.APP_DIRS);self.assertIn('vendor',builder.APP_DIRS)
   self.assertTrue((builder.REPO/'vendor/tzdata-zoneinfo.zip').is_file())
  def test_offline_windows_fallback_computes_correct_zones(self):

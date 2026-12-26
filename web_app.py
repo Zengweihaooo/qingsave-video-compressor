@@ -29,6 +29,7 @@ import video_repair
 import time
 import processing_time
 import upload_manager
+import catalog_sync
 import pipeline_runtime as pipeline
 
 TOKEN = secrets.token_urlsafe(32)
@@ -1033,6 +1034,22 @@ class Handler(BaseHTTPRequestHandler):
             data=json.loads(self.rfile.read(length) or '{}')
             if self.path.startswith('/uploads/'):
                 ledger = upload_ledger()
+                if self.path == '/uploads/sync':
+                    if 'device_name' in data:
+                        name=str(data['device_name']).strip()
+                        if not name or len(name)>64: raise ValueError('请输入简短的设备名称')
+                        config=data.get('sftp')
+                        if config:
+                            catalog_sync.sftp_args(config)
+                        prefs=preferences()
+                        prefs['catalog_sync']={**catalog_sync.options(ledger),'device_name':name,'sftp':config}
+                        applog.save_json('preferences.json',prefs)
+                    if data.get('start'):
+                        catalog_sync.REQUEST.set()
+                    self.reply({'health':catalog_sync.catalog_health(ledger),'options':catalog_sync.options(ledger),
+                                'last':applog.load_json('catalog-status.json',{}),
+                                'running':catalog_sync.RUNNING.is_set(),'pending':catalog_sync.REQUEST.is_set()})
+                    return
                 if self.path == '/uploads/state':
                     self.reply({'summary': ledger.summary(), 'rows': ledger.rows(str(data.get('query',''))[:300], str(data.get('status',''))), 'folders': [{k:v for k,v in g.items() if k!='files'} for g in ledger.folder_snapshots()], 'cloud_inventory':ledger.inventory()}); return
                 if self.path == '/uploads/record':
@@ -1278,6 +1295,7 @@ if __name__=='__main__':
             queue_recording_timeline(item['output'])
     threading.Thread(target=storage.monitor, args=(storage_returned,), daemon=True).start()
     DRAINER['on'] = True
+    threading.Thread(target=catalog_sync.watch,args=(upload_ledger,working),daemon=True).start()
     for target in (drain_events, queue_saver, probe_hardware, tag_loop, timeline_worker):
         threading.Thread(target=target, daemon=True).start()
     applog.write('轻存', f'已启动 {url}' + (f'，上次有 {interrupted} 个任务没做完' if interrupted else ''))

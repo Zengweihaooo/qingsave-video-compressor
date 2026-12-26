@@ -1,6 +1,6 @@
 """Local media and cloud evidence ledger. Never moves, uploads or deletes media."""
 import csv
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 import datetime as dt
 import hashlib
 import io
@@ -21,6 +21,7 @@ DATE_FOLDER = re.compile(r'^\d{1,2}[.月-]\d{1,2}')
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, role TEXT NOT NULL, sha256 TEXT, bytes INTEGER, camera_name TEXT, recorded TEXT, first_seen TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS file_hash ON files(role,sha256);
+CREATE INDEX IF NOT EXISTS file_hash_nocase ON files(role,sha256 COLLATE NOCASE);
 CREATE TABLE IF NOT EXISTS file_redirects(old_id TEXT PRIMARY KEY,canonical_id TEXT NOT NULL,merged_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS locations(file_id TEXT NOT NULL REFERENCES files(id),path TEXT NOT NULL,name TEXT NOT NULL,volume TEXT,availability TEXT NOT NULL DEFAULT 'unknown',size INTEGER,mtime_ns INTEGER,last_checked TEXT,PRIMARY KEY(file_id,path));
 CREATE INDEX IF NOT EXISTS location_path ON locations(path);
@@ -40,7 +41,15 @@ PRAGMA user_version=2;
 
 
 def remote(path):
-    return str(path).lower().startswith('windows-desktop:')
+    return str(path).lower().startswith(('windows-desktop:', 'qingsave:'))
+
+
+def _place(path):
+    if re.match(r'^qingsave://[0-9a-f]{32}/windows/',path):
+        return 'windows_desktop'
+    if path.startswith('/Volumes/') or re.match(r'^qingsave://[0-9a-f]{32}/macos//Volumes/',path):
+        return 'mac_drive'
+    return 'unknown'
 
 
 def now():
@@ -115,11 +124,10 @@ class Ledger:
         self.mounted = lambda root: not remote(root) and (mounted or os.path.ismount)(root)
         self._scan_lock = threading.Lock()
         self.job = {'running': False, 'phase': '尚未扫描', 'processed': 0, 'total': 0, 'errors': []}
-        with self.connect() as c:
+        with closing(self.connect()) as c,c:
             c.executescript(SCHEMA)
             media_catalog.initialize(c)
             c.execute('PRAGMA user_version=3')
-        with self.connect() as c:
             if c.execute("SELECT 1 FROM settings WHERE key='last_scan'").fetchone():
                 self.job['phase'] = '已载入最近核对结果'
         try:
@@ -316,6 +324,8 @@ class Ledger:
         # Backups and application dependencies remain outside the media catalogue.
         skip={'System Volume Information','$RECYCLE.BIN','.Trashes','.Spotlight-V100','.fseventsd','.git','.venv','vendor','node_modules','bin','runtime'}
         for current,dirs,names in os.walk(root,followlinks=False):
+            if Path(current).name=='.qingsave':
+                dirs[:]=[d for d in dirs if d.lower()!='exchange']
             dirs[:]=[d for d in dirs if d not in skip and not re.search(r'backup|备份|归档',d,re.I) and not d.endswith(('.sparsebundle','.app','.photoslibrary')) and not (Path(current)/d).is_symlink() and (not d.startswith('.') or d=='.qingsave')]
             for n in names:
                 p=Path(current)/n
@@ -345,12 +355,11 @@ class Ledger:
         if file_ids is not None:
             query += ' WHERE file_id IN (?,?)'
         for loc in c.execute(query, file_ids or ()).fetchall():
+            if remote(loc['path']):continue
             root = loc['volume']
             if not root or not self.mounted(root):
                 state, size, mtime = ('deleted' if loc['availability']=='deleted' else 'offline'), None, None
-                if remote(loc['path']):continue
             else:
-                if remote(loc['path']):continue
                 try:
                     p = Path(loc['path'])
                     if p.is_symlink():
@@ -396,7 +405,7 @@ class Ledger:
                         self.job['errors'].append(str(e))
                 self.import_history(c)
                 self.observe_locations(c)
-                candidates = c.execute("SELECT v.*,l.size,l.mtime_ns FROM validation v JOIN locations l ON l.file_id=v.file_id AND l.path=v.path WHERE l.availability='present' AND l.path NOT LIKE 'windows-desktop:%' AND v.expected_sha IS NOT NULL AND v.state!='unverified'").fetchall()
+                candidates = c.execute("SELECT v.*,l.size,l.mtime_ns FROM validation v JOIN effective_locations l ON l.file_id=v.file_id AND l.path=v.path WHERE l.availability='present' AND l.path NOT LIKE 'windows-desktop:%' AND l.path NOT LIKE 'qingsave:%' AND v.expected_sha IS NOT NULL AND v.state!='unverified'").fetchall()
             self.job.update(phase='校验压缩版内容' if hash_outputs else '核对压缩记录', total=len(candidates))
             for idx, row in enumerate(candidates):
                 self.job.update(processed=idx, file=Path(row['path']).name)
@@ -508,8 +517,10 @@ class Ledger:
         with self.connect() as c:
             files = [dict(r) for r in c.execute('SELECT * FROM files ORDER BY recorded DESC,first_seen DESC')]
             locs = {}
-            for r in c.execute('SELECT * FROM locations'):
+            places={(r[0],r[1]):r[2] for r in c.execute("SELECT file_id,path,place FROM catalog_places WHERE path LIKE 'windows-desktop:%'")}
+            for r in c.execute('SELECT * FROM distinct_locations'):
                 observation=dict(r)
+                observation['place']=places.get((r['file_id'],r['path']),_place(r['path']))
                 if not remote(observation['path']) and observation['availability']!='deleted' and observation['volume'] and not self.mounted(observation['volume']):
                     observation['availability']='offline'
                 locs.setdefault(r['file_id'], []).append(observation)
@@ -639,7 +650,7 @@ class Ledger:
                     ids=c.execute('SELECT DISTINCT f.file_id FROM catalog_files f JOIN locations l ON l.file_id=f.file_id WHERE l.path=? AND f.recorded_file_bytes=? AND f.observed_present_copy_count=0 AND f.video_codec IS NULL AND (f.probe_state IS NULL OR f.probe_state IN (\'not_observed\',\'partial\'))',(old_path,size)).fetchall()
                     if len(ids)!=1:continue
                     fid=ids[0][0]
-                    mtimes={r[0] for r in c.execute("SELECT mtime_ns FROM locations WHERE file_id=? AND path NOT LIKE 'windows-desktop:%' AND mtime_ns IS NOT NULL",(fid,))}
+                    mtimes={r[0] for r in c.execute("SELECT mtime_ns FROM locations WHERE file_id=? AND path NOT LIKE 'windows-desktop:%' AND path NOT LIKE 'qingsave:%' AND mtime_ns IS NOT NULL",(fid,))}
                     for record in c.execute('SELECT source_id,output_id,full_record_json FROM catalog_compression WHERE source_id=? OR output_id=?',(fid,fid)):
                         payload=json.loads(record['full_record_json']);state=payload.get('source_state' if record['source_id']==fid else 'output_state') or {}
                         if state.get('mtime_ns') is not None:mtimes.add(state['mtime_ns'])
@@ -661,7 +672,7 @@ class Ledger:
         try:
             self.job.update(running=True,phase='读取录制时间线',processed=0,errors=[])
             with self.connect() as c:
-                rows=c.execute("SELECT f.*,l.path,l.size,l.mtime_ns,l.availability,l.volume FROM files f LEFT JOIN locations l ON l.file_id=f.id WHERE (l.path IS NULL OR l.path NOT LIKE 'windows-desktop:%') AND f.role IN ('original','compressed','proxy','partial','diagnostic') ORDER BY f.id,l.last_checked DESC").fetchall()
+                rows=c.execute("SELECT f.*,l.path,l.size,l.mtime_ns,l.availability,l.volume FROM files f LEFT JOIN effective_locations l ON l.file_id=f.id WHERE (l.path IS NULL OR l.path NOT LIKE 'windows-desktop:%' AND l.path NOT LIKE 'qingsave:%') AND f.role IN ('original','compressed','proxy','partial','diagnostic') ORDER BY f.id,l.last_checked DESC").fetchall()
             grouped={}
             for r in rows:grouped.setdefault(r['id'],[]).append(r)
             self.job['total']=len(grouped)
@@ -711,7 +722,7 @@ class Ledger:
         grouped = {}
         seen = set()
         with self.connect() as c:
-            rows = c.execute("SELECT v.*,l.size,l.mtime_ns,f.sha256 FROM validation v JOIN locations l ON l.file_id=v.file_id AND l.path=v.path JOIN files f ON f.id=v.file_id WHERE v.state='hash_verified' AND l.availability='present' AND l.path NOT LIKE 'windows-desktop:%' AND NOT EXISTS (SELECT 1 FROM cloud_items i JOIN cloud_groups g ON g.id=i.group_id WHERE i.file_id=v.file_id AND g.state='cloud_verified') ORDER BY v.path").fetchall()
+            rows = c.execute("SELECT v.*,l.size,l.mtime_ns,f.sha256 FROM validation v JOIN effective_locations l ON l.file_id=v.file_id AND l.path=v.path JOIN files f ON f.id=v.file_id WHERE v.state='hash_verified' AND l.availability='present' AND l.path NOT LIKE 'windows-desktop:%' AND l.path NOT LIKE 'qingsave:%' AND NOT EXISTS (SELECT 1 FROM cloud_items i JOIN cloud_groups g ON g.id=i.group_id WHERE i.file_id=v.file_id AND g.state='cloud_verified') ORDER BY v.path").fetchall()
         with self.connect() as c:
             proven_metadata=set()
             for g in c.execute("SELECT g.path,e.payload FROM cloud_groups g JOIN evidence e ON e.id=g.evidence_id WHERE g.state='cloud_verified'"):
@@ -773,7 +784,7 @@ class Ledger:
         """Current complete folder snapshots for human cloud-detail readback, not upload actions."""
         grouped={}
         with self.connect() as c:
-            entries=c.execute("SELECT v.*,l.size,l.mtime_ns FROM validation v JOIN locations l ON l.path=v.path AND l.file_id=v.file_id WHERE v.state='hash_verified' AND l.availability='present' AND l.path NOT LIKE 'windows-desktop:%' ORDER BY v.path").fetchall()
+            entries=c.execute("SELECT v.*,l.size,l.mtime_ns FROM validation v JOIN effective_locations l ON l.path=v.path AND l.file_id=v.file_id WHERE v.state='hash_verified' AND l.availability='present' AND l.path NOT LIKE 'windows-desktop:%' AND l.path NOT LIKE 'qingsave:%' ORDER BY v.path").fetchall()
         for r in entries:
             p=Path(r['path'])
             if not self.mounted(self.volume(p) or ''):
@@ -818,15 +829,14 @@ class Ledger:
         root=next((r for r in reversed(self.roots) if self.mounted(str(r))),None)
         if root is None:
             return None
-        folder=root/'.qingsave'/'upload-management';folder.mkdir(parents=True,exist_ok=True)
+        from catalog_sync import atomic, backup, read, safe
+        folder=safe(root/'.qingsave'/'upload-management',root)
+        folder.mkdir(parents=True,exist_ok=True)
         target=folder/'upload-management.sqlite3'
-        with self.connect() as source, sqlite3.connect(str(target)) as destination:
-            source.backup(destination)
-            if destination.execute('PRAGMA quick_check').fetchone()[0]!='ok':
-                raise ValueError('SSD管理库副本校验失败')
+        backup(self,target)
         rules=self.data_dir/'timeline-rules.json'
         if rules.is_file():
-            temp=folder/'timeline-rules.json.tmp';temp.write_bytes(rules.read_bytes());temp.replace(folder/'timeline-rules.json')
+            atomic(folder/'timeline-rules.json',read(rules,4<<20))
         return str(target)
 
     def record_batch_event(self, batch_id, state, reference, observation):
@@ -836,6 +846,8 @@ class Ledger:
             row=c.execute('SELECT manifest FROM upload_batches WHERE id=?',(batch_id,)).fetchone()
             if row is None:
                 raise ValueError('未知上传批次')
+            if any(remote(i.get('local_path','')) or remote(i.get('original_path','')) for g in json.loads(row[0])['groups'] for i in g['files']):
+                raise ValueError('远端批次不能在本机登记上传')
             eid=self.evidence(c,'client_upload_observation',reference,observation)
             c.execute('INSERT INTO upload_events(batch_id,state,at,evidence_id) VALUES(?,?,?,?)',(batch_id,state,now(),eid))
             c.execute('UPDATE upload_batches SET state=? WHERE id=?',(state,batch_id))
@@ -872,10 +884,10 @@ def sync_mac_mount():
     import applog
 
     roots = tuple(Path('/Volumes') / name for name in ('Data', 'Weihao'))
-    if not any(root.is_mount() for root in roots):
-        return
     ledger = Ledger(applog.DATA_DIR, roots)
     indexed, errors = ledger.sync_attached_compressions()
+    from catalog_sync import sync_all
+    sync_all(ledger)
     applog.write('时间线', f'接盘自动核对：新增或更新 {indexed} 组原片与压缩版')
     for error in errors:
         applog.write('时间线', error)
