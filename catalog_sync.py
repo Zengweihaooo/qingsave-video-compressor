@@ -563,31 +563,43 @@ def sftp_args(config):
             '-i',key,alias]
 
 
+def sftp_timeout(size):
+    # Allow 10 KiB/s plus connection and filesystem overhead.
+    return min(4*3600, 60 + (size+10239)//10240)
+
+
 def sftp_sync(ledger,config,result):
     args=sftp_args(config)
     cache=safe(ledger.data_dir/'catalog-cache'/hashlib.sha256(repr(args+[config['folder']]).encode()).hexdigest(),ledger.data_dir)
     cache.mkdir(parents=True,exist_ok=True)
     own=identity(ledger)['device_id']
 
-    def run(commands,cwd=cache):
+    def run(commands,cwd=cache,size=0):
         batch='cd '+config['folder']+'\n'+'\n'.join(commands)+'\n'
         r=subprocess.run(args,input=batch.encode(),cwd=cwd,stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL,timeout=180)
+                         stderr=subprocess.DEVNULL,timeout=sftp_timeout(size),
+                         creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         if r.returncode:
             raise OSError('SFTP 失败')
         return r.stdout.decode('utf8','replace').splitlines()
 
-    def entries(lines,kind):
-        # Only regular files and real directories. Never use a listing as a command.
-        return {line.split()[-1].split('/')[-1] for line in lines if line.startswith(kind) and len(line.split())>=9}
+    def listing(directory=None):
+        commands=['cd '+directory] if directory else []
+        entries={}
+        for line in run(commands+['ls -lan']):
+            # Preserve the entire name so a suffix cannot match a cleanup pattern.
+            fields=line.split(None,8)
+            if len(fields)==9 and fields[4].isdecimal():
+                entries[fields[8]]=(fields[0][0],int(fields[4]))
+        return entries
 
-    directories=entries(run(['ls -lan']), 'd')
+    directories={name for name,(kind,_) in listing().items() if kind=='d'}
     for peer in sorted(directories-{own}):
         if not ID.fullmatch(peer):
             continue
         try:
-            files=entries(run(['cd '+peer,'ls -lan']),'-')
-            if not {META,CAT}<=files:
+            files={name:size for name,(kind,size) in listing(peer).items() if kind=='-'}
+            if not {META,CAT}<=files.keys():
                 raise ValueError('快照不完整')
             dest=device_folder(cache/peer)
             dest.mkdir(exist_ok=True)
@@ -598,10 +610,27 @@ def sftp_sync(ledger,config,result):
                 m=metadata(tmp)
                 if safe(dest/META).exists() and read(dest/META)==read(tmp/META) and safe(dest/CAT).exists() and sha(dest/CAT)==m['sha256']:
                     continue
-                names=[CAT]+([RULES] if RULES in files else [])
-                run([f'get {peer}/{n} {n}' for n in names],tmp)
-                for n in [*names,META]:
-                    (tmp/n).replace(safe(dest/n))
+                size=m['bytes']
+                if size>LIMIT+1048576:
+                    raise ValueError('目录过大')
+                part=safe(dest/(m['sha256']+'.part'))
+                for old in dest.glob('*.part'):
+                    if old!=part and re.fullmatch(r'[0-9a-f]{64}\.part',old.name):
+                        safe(old).unlink()
+                offset=part.stat().st_size if part.exists() else -1
+                if offset!=size:
+                    op='reget' if 0<offset<size else 'get'
+                    run([f'{op} {peer}/{CAT} {part.name}'],dest,size)
+                if part.stat().st_size!=size or sha(part)!=m['sha256']:
+                    part.unlink()
+                    raise ValueError('摘要不符')
+                if RULES in files:
+                    run([f'get {peer}/{RULES} {RULES}'],tmp,files[RULES])
+                    (tmp/RULES).replace(safe(dest/RULES))
+                else:
+                    safe(dest/RULES).unlink(missing_ok=True)
+                part.replace(safe(dest/CAT))
+                (tmp/META).replace(safe(dest/META))
         except Exception:
             result['errors']+=1
     add(result,merge(ledger,cache))
@@ -610,16 +639,43 @@ def sftp_sync(ledger,config,result):
     pending=cache.parent/(cache.name+'.sent')
     if own in directories and pending.exists() and read(pending)==read(folder/META):
         return
-    commands=[] if own in directories else ['mkdir '+own]
+    if own not in directories:
+        run(['mkdir '+own])
+    entries=listing(own)
+    stale={name for name,(kind,_) in entries.items() if kind=='-' and
+           re.fullmatch(r'(?:[0-9a-f]{32}|qingsave-[0-9a-f]{64})\.tmp',name)}
+    commands=[]
     for n in (CAT,RULES,META):
-        if safe(folder/n).exists():
-            tmp=own+'/'+uuid.uuid4().hex+'.tmp'
-            commands.extend([f'put {n} {tmp}',f'rename {tmp} {own}/{n}'])
-        elif n==RULES and own in directories:
-            commands.append(f'-rm {own}/{RULES}')
+        path=safe(folder/n)
+        if not path.exists():
+            if n==RULES and own in directories:
+                commands.append(f'-rm {own}/{RULES}')
+            continue
+        digest=sha(path)
+        size=path.stat().st_size
+        name=f'qingsave-{digest}.tmp'
+        tmp=own+'/'+name
+        stale.discard(name)
+        kind,offset=entries.get(name,('-',-1))
+        if kind!='-':
+            raise ValueError('临时文件类型异常')
+        if 0<offset<=size:
+            if offset<size:
+                run([f'reput {n} {tmp}'],folder,size)
+            # SFTP has no portable checksum command. Check the old prefix
+            # before promoting a resumed or already full partial.
+            with tempfile.TemporaryDirectory(dir=ledger.data_dir) as d:
+                run([f'get {tmp} check'],d,size)
+                if sha(Path(d)/'check')!=digest:
+                    run([f'put {n} {tmp}'],folder,size)
+        else:
+            run([f'put {n} {tmp}'],folder,size)
+        commands.append(f'rename {tmp} {own}/{n}')
     run(commands,folder)
     atomic(pending,read(folder/META))
     result['published']+=1
+    if stale:
+        run([f'-rm {own}/{name}' for name in sorted(stale)])
 
 
 def add(result,counts):
