@@ -193,6 +193,9 @@ def import_manifest(db, manifest, apply=False, include_class=None):
             if v['complete'] is True and not obs_only:
                 previous = c.execute("SELECT file_id,path FROM locations WHERE volume=? AND availability='present'",(volume,)).fetchall()
                 for r in previous:
+                    # Complete scans still omit agent work folders.
+                    if agent_work(r['path'].removeprefix(volume+'/')):
+                        continue
                     if r['path'] not in seen or seen[r['path']] not in (None,r['file_id']):
                         counts['missing'] += 1
                         if apply:

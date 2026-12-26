@@ -33,8 +33,12 @@ CLOUD_ATTRIBUTES = 0x1000 | 0x40000 | 0x400000
 
 def agent_work(rel):
     parts = rel.casefold().split('/')
-    return (any(a == 'documents' and b == 'codex' for a, b in zip(parts, parts[1:]))
-            or (len(parts) >= 3 and parts[0] == 'users' and parts[2] == 'codexwork'))
+    if len(parts) < 3 or parts[0] != 'users':
+        return False
+    if parts[2] == 'codexwork':
+        return True
+    start = 3 if parts[2].startswith('onedrive') else 2
+    return parts[start:start+2] == ['documents', 'codex']
 
 
 def utc():

@@ -47,9 +47,12 @@ class Inventory(unittest.TestCase):
             return [tuple(r) for r in c.execute(sql)]
 
     def test_work_and_tiny_including_legacy_manifest(self):
-        excluded = ['Users/fixture/DoCuMeNts/Codex/date/work', 'Users/fixture/CODEXWORK/work']
+        excluded = ['Users/fixture/DoCuMeNts/Codex/date/work', 'Users/fixture/CODEXWORK/work',
+                    'uSeRs/fixture/OneDrive - Test/Documents/cOdEx/work']
         allowed = ['media/Codex', 'Users/fixture/videos/CodexWork', 'Documents/Codex films',
-                   'archive/Users/fixture/CodexWork']
+                   'archive/Users/fixture/CodexWork', 'media/Documents/Codex',
+                   'archive/Users/fixture/Documents/Codex', 'Users/fixture/videos/Documents/Codex',
+                   'Users/fixture/OneDrive/videos/Documents/Codex']
         for folder in excluded + allowed:
             parent = self.root/folder
             parent.mkdir(parents=True)
@@ -66,8 +69,31 @@ class Inventory(unittest.TestCase):
         d['volumes'][0]['files'] = [dict(template, path=f+'/'+NAME) for f in excluded]
         d['volumes'][0]['files'].append(dict(template, size=3, path=NAME))
         for apply in (False, True):
-            self.assertEqual(import_manifest(self.db,d,apply), {'agent_work':2,'too_small':1})
+            self.assertEqual(import_manifest(self.db,d,apply), {'agent_work':len(excluded),'too_small':1})
         self.assertFalse(self.query('select * from files'))
+
+    def test_complete_scan_preserves_skipped_locations(self):
+        for folder in ('Users/fixture/Documents/Codex', 'Users/fixture/ONEDRIVE/Documents/Codex',
+                       'Users/fixture/CodexWork', 'media/Documents/Codex'):
+            parent = self.root/folder
+            parent.mkdir(parents=True)
+            (parent/NAME).write_bytes(FILM)
+        self.video.unlink()
+        # Seed locations as recorded before the work-folder exclusion existed.
+        with patch.object(win, 'agent_work', return_value=False), patch(
+                'import_windows_inventory.agent_work', return_value=False):
+            import_manifest(self.db, self.scan(), True)
+        sql = "select * from locations where path like '%/Users/%' order by path"
+        before = self.query(sql)
+        self.assertEqual(len(before), 3)
+        (self.root/'media/Documents/Codex'/NAME).unlink()
+        scan = self.scan()
+        self.assertTrue(scan['volumes'][0]['complete'])
+        for apply in (False, True):
+            self.assertEqual(import_manifest(self.db, scan, apply), {'missing':1})
+            self.assertEqual(self.query(sql), before)
+        self.assertEqual(self.query("select availability from locations where path like '%/media/%'"),
+                         [('missing',)])
 
     def test_cloud_only(self):
         import_manifest(self.db, self.scan(), True)
