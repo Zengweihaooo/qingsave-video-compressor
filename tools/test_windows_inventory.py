@@ -16,6 +16,7 @@ from upload_manager import Ledger
 from import_windows_inventory import import_manifest
 
 PROBE = {'format':{'duration':'7'},'streams':[{'codec_type':'video','codec_name':'hevc','duration':'6'}]}
+FILM = b'film' * 4096
 NAME = 'CAM_20990101112233_003_D.mp4'
 
 
@@ -29,7 +30,7 @@ class Inventory(unittest.TestCase):
         self.ledger = Ledger(self.base/'data',mounted=lambda root: True)
         self.db = self.ledger.db_path
         self.video = self.root/NAME
-        self.video.write_bytes(b'film')
+        self.video.write_bytes(FILM)
         volume = patch.object(win,'volume_info',return_value=(self.root,dict(serial='AB12',label='Test',
                        disk_type='HDD',filesystem='TestFS')))
         volume.start()
@@ -45,10 +46,56 @@ class Inventory(unittest.TestCase):
         with self.ledger.connect() as c:
             return [tuple(r) for r in c.execute(sql)]
 
+    def test_work_and_tiny_including_legacy_manifest(self):
+        excluded = ['Users/fixture/DoCuMeNts/Codex/date/work', 'Users/fixture/CODEXWORK/work']
+        allowed = ['media/Codex', 'Users/fixture/videos/CodexWork', 'Documents/Codex films',
+                   'archive/Users/fixture/CodexWork']
+        for folder in excluded + allowed:
+            parent = self.root/folder
+            parent.mkdir(parents=True)
+            (parent/'DJI_123.OSV').write_bytes(FILM)
+        self.video.write_bytes(FILM[:-1])
+        d = self.scan()
+        rows = d['volumes'][0]['files']
+        self.assertEqual({r['path'] for r in rows}, {NAME, *(f+'/DJI_123.OSV' for f in allowed)})
+        self.assertEqual(d['counts']['too_small'], 1)
+        self.assertEqual(d['counts']['recording'], len(allowed))
+        self.assertEqual(self.probe.call_count, len(allowed))
+        # Simulate the old classifier calling every one of these a recording.
+        template = next(r for r in rows if r['classification']=='recording')
+        d['volumes'][0]['files'] = [dict(template, path=f+'/'+NAME) for f in excluded]
+        d['volumes'][0]['files'].append(dict(template, size=3, path=NAME))
+        for apply in (False, True):
+            self.assertEqual(import_manifest(self.db,d,apply), {'agent_work':2,'too_small':1})
+        self.assertFalse(self.query('select * from files'))
+
+    def test_cloud_only(self):
+        import_manifest(self.db, self.scan(), True)
+        original = Path.lstat
+        def offline(path):
+            if path == self.video:
+                from types import SimpleNamespace
+                return SimpleNamespace(st_file_attributes=0x400400, st_size=len(FILM), st_mtime_ns=1)
+            return original(path)
+        with patch.object(Path, 'lstat', offline):
+            d = self.scan()
+        self.assertEqual(import_manifest(self.db,d,True), {'cloud_only':1})
+        self.assertEqual(self.query('select availability from locations'), [('present',)])
+        error = OSError()
+        error.winerror = 362
+        with patch.object(win, 'inspect_video', side_effect=error):
+            failed = self.scan()
+        for result in (d,failed):
+            self.assertTrue(result['volumes'][0]['complete'])
+            self.assertEqual(result['counts']['cloud_only'],1)
+            self.assertEqual(result['counts']['errors'],0)
+        with patch.object(win, 'inspect_video', side_effect=PermissionError):
+            self.assertFalse(self.scan()['volumes'][0]['complete'])
+
     def test_scanner(self):
         self.video.write_bytes(b'1234'*1000000)
-        (self.root/'movie.mkv').touch()
-        (self.root/'IMG_1234.mov').touch()
+        (self.root/'movie.mkv').write_bytes(FILM)
+        (self.root/'IMG_1234.mov').write_bytes(FILM)
         (self.root/'CAM_100_LRF.mp4').touch()
         (self.root/'DJI_123.LRF').touch()
         (self.root/'alias').symlink_to(self.root)
@@ -56,7 +103,7 @@ class Inventory(unittest.TestCase):
             (self.root/folder).mkdir()
             (self.root/folder/NAME).touch()
         d = self.scan(exclusions=[self.root/'skip'], full=True)
-        self.assertEqual(d['counts'],dict(recording=2,obs=0,other_date=0,other=1,errors=0,partial=1))
+        self.assertEqual(d['counts'],dict(too_small=0,cloud_only=0,recording=2,obs=0,other_date=0,other=1,errors=0,partial=1))
         item = next(i for i in d['volumes'][0]['files'] if i['path']==NAME)
         self.assertEqual(item['fingerprint'],library.sample_hash(self.video,self.video.stat().st_size))
         self.assertEqual(item['sha256'],hashlib.sha256(self.video.read_bytes()).hexdigest())
@@ -72,7 +119,7 @@ class Inventory(unittest.TestCase):
         stem = '2023-01-02_03-04-05_0123_'
         for suffix in ('D_DJI.MP4','(延时)D_Dji_compressed.mp4','d_dji_CmP.MP4'):
             path = self.root/(stem+suffix)
-            path.touch()
+            path.write_bytes(FILM)
             self.assertEqual(compressor.clip_number(path),'0123')
             self.assertEqual(compressor.stamp(path),'20230102_030405')
         self.assertEqual(import_manifest(self.db,self.scan(),True),{'new':3})
@@ -92,9 +139,9 @@ class Inventory(unittest.TestCase):
     def test_obs_opt_in_and_counts(self):
         self.probe.return_value = ({'format':{'duration':'90001'}},None)
         for name in ('[tag] 2023-01-02.mkv','sample_obs.MP4','sample_OBS.mkv','2023-01-02_unknown.mov','movie.mov'):
-            (self.root/name).touch()
+            (self.root/name).write_bytes(FILM)
         d = self.scan()
-        self.assertEqual(d['counts'],dict(recording=1,obs=3,other=2,other_date=1,errors=0,partial=0))
+        self.assertEqual(d['counts'],dict(too_small=0,cloud_only=0,recording=1,obs=3,other=2,other_date=1,errors=0,partial=0))
         self.assertEqual(import_manifest(self.db,d,True),{'new':1,'other':2,'obs':3})
         self.assertEqual(self.query('select count(*) from files'),[(1,)])
         self.assertEqual(import_manifest(self.db,d,True,include_class='obs'),{'new':3})
@@ -103,7 +150,7 @@ class Inventory(unittest.TestCase):
 
     def test_ts_headers(self):
         for i,body in enumerate((b'export const x = 1',b'G',b'G'+bytes(187)+b'G',bytes(4)+b'G'+bytes(191)+b'G')):
-            (self.root/f'clip{i}.TS').write_bytes(body)
+            (self.root/f'clip{i}.TS').write_bytes(body.ljust(len(FILM), b" "))
         d = self.scan()
         self.assertEqual(d['counts']['other'],2)
         self.assertEqual(d['counts']['errors'],0)
@@ -122,7 +169,7 @@ class Inventory(unittest.TestCase):
             recovered = self.scan()['volumes'][0]['files'][0]
             self.assertEqual(recovered['probe'], PROBE)
             self.assertIsNone(recovered['error'])
-            self.assertEqual(recovered['sha256'], hashlib.sha256(b'film').hexdigest())
+            self.assertEqual(recovered['sha256'], hashlib.sha256(FILM).hexdigest())
             self.assertEqual(self.scan()['volumes'][0]['files'][0], recovered)
             self.assertEqual(self.probe.call_count, 3)
 
@@ -136,7 +183,7 @@ class Inventory(unittest.TestCase):
         self.assertEqual(self.probe.call_count,1)
 
     def test_resume_and_errors(self):
-        (self.root/'DJI_999.mov').touch()
+        (self.root/'DJI_999.mov').write_bytes(FILM)
         with patch.object(win.time,'monotonic',side_effect=[0,0,0,3]):
             d = self.scan(seconds=2)
         self.assertEqual(d['counts']['recording'],1)
@@ -145,11 +192,11 @@ class Inventory(unittest.TestCase):
         self.assertTrue(self.scan()['volumes'][0]['complete'])
         self.assertEqual(self.probe.call_count,2)
         with patch.object(win,'fingerprint',side_effect=OSError):
-            self.video.write_bytes(b'changed')
+            self.video.write_bytes(FILM + b'changed')
             self.assertFalse(self.scan()['volumes'][0]['complete'])
 
     def test_import_backup_and_replay(self):
-        (self.root/'film.mov').touch()
+        (self.root/'film.mov').write_bytes(FILM)
         d = self.scan()
         self.assertEqual(import_manifest(self.db,d),{'new':1,'other':1})
         self.assertFalse((self.db.parent/'inventory-backups').exists())
@@ -170,7 +217,7 @@ class Inventory(unittest.TestCase):
             self.assertEqual(c.execute('select count(*) from files').fetchone()[0],0)
 
     def test_rollback(self):
-        (self.root/'DJI_456.mp4').touch()
+        (self.root/'DJI_456.mp4').write_bytes(FILM)
         d = self.scan()
         d['volumes'][0]['files'][1]['path'] = '../invalid'
         with self.assertRaises(ValueError):
@@ -211,7 +258,7 @@ class Inventory(unittest.TestCase):
 
     def test_path_reused(self):
         import_manifest(self.db,self.scan(full=True),True)
-        self.video.write_bytes(b'next')
+        self.video.write_bytes(b'next' * 4096)
         self.assertEqual(import_manifest(self.db,self.scan(full=True),True),{'new':1,'missing':1})
         self.assertEqual(self.query('select state from catalog_places order by state'),[('missing',),('present',)])
 
@@ -226,7 +273,7 @@ class Inventory(unittest.TestCase):
 
     def test_no_probe_keeps_timeline(self):
         with self.ledger.connect() as c:
-            fid = self.ledger.file(c,'old.mov','original',size=4,camera=NAME)
+            fid = self.ledger.file(c,'old.mov','original',size=len(FILM),camera=NAME)
         self.ledger.save_timeline(fid,NAME,PROBE)
         self.probe.return_value = ({},'ffprobe unavailable')
         self.assertEqual(import_manifest(self.db,self.scan(),True),{'camera name + bytes':1})
@@ -236,9 +283,9 @@ class Inventory(unittest.TestCase):
     def test_hash_and_role(self):
         sha = hashlib.sha256(self.video.read_bytes()).hexdigest()
         with self.ledger.connect() as c:
-            fid = self.ledger.file(c,'renamed.mov','original',sha,4)
-            self.ledger.file(c,'derived.mov','compressed',sha,4)
-            self.ledger.file(c,NAME,'original','f'*64,4)
+            fid = self.ledger.file(c,'renamed.mov','original',sha,len(FILM))
+            self.ledger.file(c,'derived.mov','compressed',sha,len(FILM))
+            self.ledger.file(c,NAME,'original','f'*64,len(FILM))
         counts = import_manifest(self.db,self.scan(full=True),True)
         self.assertEqual(counts,{'sha256':1})
         self.assertEqual(self.query('select file_id from catalog_places'),[(fid,)])
@@ -246,18 +293,18 @@ class Inventory(unittest.TestCase):
     def test_weak_and_ambiguous(self):
         with self.ledger.connect() as c:
             self.ledger.file(c,'a','original',size=5,camera=NAME)
-            self.ledger.file(c,'b','original',size=4,camera='DJI_888.mov')
-            self.ledger.file(c,'c','original',size=4,camera=NAME)
+            self.ledger.file(c,'b','original',size=len(FILM),camera='DJI_888.mov')
+            self.ledger.file(c,'c','original',size=len(FILM),camera=NAME)
         d = self.scan()
         self.assertEqual(import_manifest(self.db,d),{'camera name + bytes':1})
         with self.ledger.connect() as c:
-            self.ledger.file(c,'d','original',size=4,camera=NAME)
+            self.ledger.file(c,'d','original',size=len(FILM),camera=NAME)
         self.assertEqual(import_manifest(self.db,d,True),{'ambiguous':1})
         self.assertFalse(self.query('select * from catalog_places'))
 
     def test_conflicting_sha(self):
         with self.ledger.connect() as c:
-            self.ledger.file(c,'a','original','e'*64,4,NAME)
+            self.ledger.file(c,'a','original','e'*64,len(FILM),NAME)
         self.assertEqual(import_manifest(self.db,self.scan(full=True),True),{'new':1})
 
     def test_card_and_cloud(self):

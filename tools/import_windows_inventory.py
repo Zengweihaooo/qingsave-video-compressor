@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import media_catalog
 from upload_manager import Ledger
 import video_timeline
-from windows_inventory import CAMERA, DJI_DATED, PLACES
+from windows_inventory import CAMERA, DJI_DATED, MIN_VIDEO_BYTES, PLACES, agent_work
 
 
 def camera_filename(name):
@@ -171,6 +171,15 @@ def import_manifest(db, manifest, apply=False, include_class=None):
                 seen[path] = None
                 kind = item['classification']
                 if obs_only and kind != 'obs':
+                    continue
+                if agent_work(rel):
+                    counts['agent_work'] += 1
+                    continue
+                if kind == 'cloud_only':
+                    counts['cloud_only'] += 1
+                    continue
+                if kind == 'too_small' or item['size'] < MIN_VIDEO_BYTES:
+                    counts['too_small'] += 1
                     continue
                 if kind != 'recording' and not (kind == 'obs' and include_class == 'obs'):
                     counts['obs' if kind == 'obs' else 'other'] += 1

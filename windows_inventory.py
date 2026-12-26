@@ -26,6 +26,15 @@ DJI_DATED = re.compile(
     r'^(?P<stamp>20\d{2}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})_(?P<counter>\d{4})_'
     r'(?:(?:compressed|cmp)_)?(?:[（(][^()（）]+[）)]_?)?D_DJI(?:_(?:compressed|cmp))?$', re.I)
 MIB = 1024**2
+MIN_VIDEO_BYTES = 16 * 1024
+# FILE_ATTRIBUTE_OFFLINE, RECALL_ON_OPEN and RECALL_ON_DATA_ACCESS.
+CLOUD_ATTRIBUTES = 0x1000 | 0x40000 | 0x400000
+
+
+def agent_work(rel):
+    parts = rel.casefold().split('/')
+    return (any(a == 'documents' and b == 'codex' for a, b in zip(parts, parts[1:]))
+            or (len(parts) >= 3 and parts[0] == 'users' and parts[2] == 'codexwork'))
 
 
 def utc():
@@ -114,6 +123,9 @@ def atomic(path, data):
 def inspect_video(path, base, serial, cache, full, exe, failures=None):
     st = path.stat()
     rel = path.relative_to(base).as_posix()
+    if st.st_size < MIN_VIDEO_BYTES:
+        return dict(serial=serial, path=rel, size=st.st_size, mtime_ns=st.st_mtime_ns,
+                    classification='too_small', error=None)
     identity = [serial, rel, st.st_size, st.st_mtime_ns]
     key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
     slot = cache / key[:2] / (key+'.json')
@@ -149,8 +161,8 @@ def inspect_video(path, base, serial, cache, full, exe, failures=None):
     return row
 
 
-def linked(path):
-    info = path.lstat()
+def linked(path, info=None):
+    info = info or path.lstat()
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info,'st_file_attributes',0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
@@ -159,7 +171,7 @@ def scan(roots, cache, exclusions=(), places=None, full=False, seconds=None):
     exe = shutil.which('ffprobe') or shutil.which('ffprobe', path=str(Path(__file__).parent/'bin'))
     volumes = []
     failures = {}
-    counts = dict(recording=0, obs=0, other=0, other_date=0, errors=0, partial=0)
+    counts = dict(recording=0, too_small=0, cloud_only=0, obs=0, other=0, other_date=0, errors=0, partial=0)
     for root in roots:
         root = Path(root).absolute()
         base, v = volume_info(root)
@@ -171,10 +183,17 @@ def scan(roots, cache, exclusions=(), places=None, full=False, seconds=None):
                  override=bool(override), observed_at=utc(), files=[],
                  complete=root==base and not excluded and v['serial']!='unknown')
         volumes.append(v)
+        def cloud_only(path, info=None):
+            v['files'].append(dict(serial=v['serial'], path=path.relative_to(base).as_posix(),
+                                   classification='cloud_only', error=None, size=info.st_size if info else None,
+                                   mtime_ns=info.st_mtime_ns if info else None))
+            counts['cloud_only'] += 1
         def failure(exc):
             counts['errors'] += 1
             v['complete'] = False
         def skip(p):
+            if agent_work(p.relative_to(base).as_posix()):
+                return True
             if p.name.lower() in SKIP or any(p==x or x in p.parents for x in excluded):
                 return True
             try:
@@ -198,7 +217,13 @@ def scan(roots, cache, exclusions=(), places=None, full=False, seconds=None):
                     if path.suffix.lower() not in VIDEO or re.search(r'(?:^|[_. -])LRF(?:-\d+)?$',path.stem,re.I):
                         continue
                     try:
-                        if skip(path) or not stat.S_ISREG(path.stat().st_mode):
+                        if path in excluded:
+                            continue
+                        info = path.lstat()
+                        if getattr(info, 'st_file_attributes', 0) & CLOUD_ATTRIBUTES:
+                            cloud_only(path, info)
+                            continue
+                        if linked(path, info) or not stat.S_ISREG(info.st_mode):
                             continue
                         if path.suffix.lower() == '.ts':
                             with path.open('rb') as stream:
@@ -214,7 +239,11 @@ def scan(roots, cache, exclusions=(), places=None, full=False, seconds=None):
                             counts['other_date'] += 1
                         counts['errors'] += int(bool(row['error']))
                     except OSError as exc:
-                        failure(exc)
+                        # Provider unavailable or file offline, even if stat failed.
+                        if getattr(exc, 'winerror', None) in (362, 4350):
+                            cloud_only(path)
+                        else:
+                            failure(exc)
         except OSError as exc:
             failure(exc)
         counts['partial'] += int(not v['complete'])
