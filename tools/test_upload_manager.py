@@ -57,6 +57,53 @@ class LedgerTest(unittest.TestCase):
  def test_hash_identity_survives_move_and_keeps_old_name(self):
   self.l.scan();old=self.l.rows()[0]['id'];new=self.org.with_name('20261126_120000_ORG_001.mp4');self.org.rename(new)
   rec={**self.rec,'source':str(new)};Path(str(self.out)+'.dji.json').write_text(json.dumps(rec));self.l.scan();rows=self.l.rows();self.assertEqual(len(rows),1);self.assertEqual(rows[0]['id'],old);self.assertEqual(len(rows[0]['locations']),2)
+ def test_windows_receipt_relinks_mounted_mac_paths(self):
+  record = dict(self.rec, source='F:\\11.26_ORG\\'+self.org.name,
+                output='F:\\11.26_CMP\\'+self.out.name)
+  Path(str(self.out)+'.dji.json').write_text(json.dumps(record))
+  self.l.scan()
+  with self.l.connect() as c:
+   pair = c.execute(
+    "SELECT src.sha256,out.sha256 FROM links "
+    "JOIN files src ON src.id=links.source_id JOIN files out ON out.id=links.output_id "
+    "JOIN locations s ON s.file_id=src.id JOIN locations o ON o.file_id=out.id "
+    "WHERE s.path=? AND o.path=?", (str(self.org),str(self.out))).fetchone()
+  self.assertIsNotNone(pair)
+  self.assertEqual(tuple(pair), (record['source_sha256'], record['output_sha256']))
+ def test_completed_receipt_populates_both_timelines_and_is_idempotent(self):
+  manifest = Path(str(self.out)+'.dji.json')
+  record = dict(self.rec, source_probe={'format': {'duration': '10'}},
+                output_probe={'format': {'duration': '10'}})
+  manifest.write_text(json.dumps(record))
+  self.assertTrue(self.l.index_completed_compression(manifest))
+  self.assertFalse(self.l.index_completed_compression(manifest))
+  with self.l.connect() as c:
+   self.assertEqual(c.execute('SELECT count(*) FROM links').fetchone()[0], 1)
+   timelines = [json.loads(row[0]) for row in c.execute('SELECT payload FROM timeline')]
+   self.assertEqual([row['duration_seconds'] for row in timelines], [10, 10])
+   self.assertEqual(c.execute('SELECT state FROM validation').fetchone()[0], 'hash_verified')
+ def test_mount_imports_windows_receipt_without_queue_or_manual_scan(self):
+  record = dict(self.rec, source='F:' + chr(92) + self.org.relative_to(self.vol).as_posix().replace('/', chr(92)),
+                output='F:' + chr(92) + self.out.relative_to(self.vol).as_posix().replace('/', chr(92)),
+                source_probe={'format': {'duration': '10'}}, output_probe={'format': {'duration': '10'}})
+  Path(str(self.out)+'.dji.json').write_text(json.dumps(record))
+  self.connected = False
+  self.assertEqual(self.l.sync_attached_compressions(), (0, []))
+  self.connected = True
+  self.assertEqual(self.l.sync_attached_compressions(), (1, []))
+  row = self.l.rows()[0]
+  self.assertEqual(row['timeline']['duration_seconds'], 10)
+  self.assertIn(str(self.org), [location['path'] for location in row['locations']])
+  self.assertIn(str(self.out), [location['path'] for location in row['outputs'][0]['locations']])
+ def test_automatic_index_rejects_failed_or_changed_output(self):
+  manifest = Path(str(self.out)+'.dji.json')
+  manifest.write_text(json.dumps(dict(self.rec, verified=False)))
+  self.assertFalse(self.l.index_completed_compression(manifest))
+  manifest.write_text(json.dumps(self.rec))
+  self.out.write_bytes(b'changed!!!')
+  self.assertFalse(self.l.index_completed_compression(manifest))
+  with self.l.connect() as c:
+   self.assertEqual(c.execute('SELECT count(*) FROM timeline').fetchone()[0], 0)
  def test_manual_folder_proof_requires_both_exact_totals(self):
   self.l.scan();g=self.l.folder_snapshots()[0]
   with self.assertRaises(ValueError):self.l.record_folder(g['folder'],'cloud_verified',g['file_count'],g['bytes']+1,'Baidu Details')

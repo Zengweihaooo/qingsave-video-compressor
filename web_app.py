@@ -29,6 +29,7 @@ import video_repair
 import time
 import processing_time
 import upload_manager
+import catalog_sync
 import pipeline_runtime as pipeline
 
 TOKEN = secrets.token_urlsafe(32)
@@ -48,6 +49,7 @@ QUEUE_FILE = 'queue.json'
 TIME_ESTIMATOR = processing_time.Estimator()
 UPLOAD_LEDGER = None
 UPLOAD_LEDGER_LOCK = threading.Lock()
+TIMELINE_RECEIPTS = queue.Queue()
 
 def upload_ledger():
     global UPLOAD_LEDGER
@@ -55,6 +57,20 @@ def upload_ledger():
         if UPLOAD_LEDGER is None:
             UPLOAD_LEDGER = upload_manager.Ledger(applog.DATA_DIR, LIBRARY_ROOTS)
     return UPLOAD_LEDGER
+
+
+def queue_recording_timeline(output):
+    TIMELINE_RECEIPTS.put(Path(output).with_suffix('.mp4.dji.json'))
+
+
+def timeline_worker():
+    while True:
+        manifest = TIMELINE_RECEIPTS.get()
+        try:
+            if upload_ledger().index_completed_compression(manifest):
+                applog.write('时间线', f'已关联原片与压缩版：{manifest.name}')
+        except Exception as error:
+            applog.write('时间线', f'{manifest.name}：自动入库失败：{error}')
 
 PREFERRED_PORT = 39390  # fixed so a bookmark / the launcher always finds the running copy
 TEMP_PARTIAL_RE = re.compile(r'^\.[0-9a-f]{32}\.partial\.mp4$')
@@ -554,6 +570,8 @@ def _process_task(item,owner):
     if item.get('kind') in ('already_done', 'duplicate'):
         try:
             if resolve_clash(item, owner):
+                if item.get('status') == 'completed' and not item.get('return_path'):
+                    queue_recording_timeline(item['output'])
                 return
         except Exception as error:
             with task_condition:
@@ -615,6 +633,8 @@ def _process_task(item,owner):
                  engine=item.get('engine'), video=item['video'], audio=item['audio'], seconds=round(time.time() - started, 1),
                  source_size=(record.get('source_state') or {}).get('size'), output_size=(record.get('output_state') or {}).get('size'),
                  estimated_size=item.get('estimated_size'), raw_estimate=item.get('raw_estimate'))
+    if item['status'] == 'completed' and not item.get('return_path'):
+        queue_recording_timeline(item['output'])
 
 def space_summary(data):
     """Drive space before / now / after the queue, plus what adding the current selection would do."""
@@ -731,6 +751,7 @@ def storage_returned(entry):
             if final_manifest not in worker.manifests:
                 worker.manifests.append(final_manifest)
             task_condition.notify_all()
+    queue_recording_timeline(entry['target'])
 
 def snapshot_queue():
     with task_condition:
@@ -1013,6 +1034,22 @@ class Handler(BaseHTTPRequestHandler):
             data=json.loads(self.rfile.read(length) or '{}')
             if self.path.startswith('/uploads/'):
                 ledger = upload_ledger()
+                if self.path == '/uploads/sync':
+                    if 'device_name' in data:
+                        name=str(data['device_name']).strip()
+                        if not name or len(name)>64: raise ValueError('请输入简短的设备名称')
+                        config=data.get('sftp')
+                        if config:
+                            catalog_sync.sftp_args(config)
+                        prefs=preferences()
+                        prefs['catalog_sync']={**catalog_sync.options(ledger),'device_name':name,'sftp':config}
+                        applog.save_json('preferences.json',prefs)
+                    if data.get('start'):
+                        catalog_sync.REQUEST.set()
+                    self.reply({'health':catalog_sync.catalog_health(ledger),'options':catalog_sync.options(ledger),
+                                'last':applog.load_json('catalog-status.json',{}),
+                                'running':catalog_sync.RUNNING.is_set(),'pending':catalog_sync.REQUEST.is_set()})
+                    return
                 if self.path == '/uploads/state':
                     self.reply({'summary': ledger.summary(), 'rows': ledger.rows(str(data.get('query',''))[:300], str(data.get('status',''))), 'folders': [{k:v for k,v in g.items() if k!='files'} for g in ledger.folder_snapshots()], 'cloud_inventory':ledger.inventory()}); return
                 if self.path == '/uploads/record':
@@ -1253,9 +1290,13 @@ if __name__=='__main__':
     pipeline.initialize()
     storage.initialize()
     interrupted = load_queue()
+    for item in tasks:
+        if item['status'] == 'completed' and item.get('output') and not item.get('return_path'):
+            queue_recording_timeline(item['output'])
     threading.Thread(target=storage.monitor, args=(storage_returned,), daemon=True).start()
     DRAINER['on'] = True
-    for target in (drain_events, queue_saver, probe_hardware, tag_loop):
+    threading.Thread(target=catalog_sync.watch,args=(upload_ledger,working),daemon=True).start()
+    for target in (drain_events, queue_saver, probe_hardware, tag_loop, timeline_worker):
         threading.Thread(target=target, daemon=True).start()
     applog.write('轻存', f'已启动 {url}' + (f'，上次有 {interrupted} 个任务没做完' if interrupted else ''))
     print('视频压缩页面已启动：'+url+'\n运行期间请保留此窗口。在页面右上角点「退出轻存」，或按 Ctrl+C 退出。')

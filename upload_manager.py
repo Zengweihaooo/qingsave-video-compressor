@@ -1,13 +1,15 @@
 """Local media and cloud evidence ledger. Never moves, uploads or deletes media."""
 import csv
+from contextlib import closing, nullcontext
 import datetime as dt
 import hashlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import sqlite3
+import sys
 import threading
 import uuid
 import video_timeline
@@ -19,6 +21,7 @@ DATE_FOLDER = re.compile(r'^\d{1,2}[.月-]\d{1,2}')
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, role TEXT NOT NULL, sha256 TEXT, bytes INTEGER, camera_name TEXT, recorded TEXT, first_seen TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS file_hash ON files(role,sha256);
+CREATE INDEX IF NOT EXISTS file_hash_nocase ON files(role,sha256 COLLATE NOCASE);
 CREATE TABLE IF NOT EXISTS file_redirects(old_id TEXT PRIMARY KEY,canonical_id TEXT NOT NULL,merged_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS locations(file_id TEXT NOT NULL REFERENCES files(id),path TEXT NOT NULL,name TEXT NOT NULL,volume TEXT,availability TEXT NOT NULL DEFAULT 'unknown',size INTEGER,mtime_ns INTEGER,last_checked TEXT,PRIMARY KEY(file_id,path));
 CREATE INDEX IF NOT EXISTS location_path ON locations(path);
@@ -38,7 +41,15 @@ PRAGMA user_version=2;
 
 
 def remote(path):
-    return str(path).lower().startswith('windows-desktop:')
+    return str(path).lower().startswith(('windows-desktop:', 'qingsave:'))
+
+
+def _place(path):
+    if re.match(r'^qingsave://[0-9a-f]{32}/windows/',path):
+        return 'windows_desktop'
+    if path.startswith('/Volumes/') or re.match(r'^qingsave://[0-9a-f]{32}/macos//Volumes/',path):
+        return 'mac_drive'
+    return 'unknown'
 
 
 def now():
@@ -51,6 +62,38 @@ def digest(path):
         for block in iter(lambda: f.read(8 * 1024 * 1024), b''):
             h.update(block)
     return h.hexdigest()
+
+
+def rank(table,row):
+    if table=='timeline':
+        t=json.loads(row['payload'])
+        quality=(bool(t.get('duration_seconds')),bool(t.get('timezone')))
+    elif table=='locations':
+        quality=row['availability']!='unknown'
+    elif table=='metadata_archives':
+        quality=row['observation_state']=='archive_verified'
+    else:
+        quality=row.get('state') in ('cloud_verified','hash_verified')
+    stamp=next((row.get(k) for k in ('last_checked','checked_at','observed_at','created_at','removed_at') if row.get(k)),None)
+    try:
+        stamp=dt.datetime.fromisoformat(stamp.replace('Z','+00:00')).timestamp() if stamp else 0
+    except ValueError:
+        stamp=0
+    return quality,stamp,repr(sorted(row.items()))
+
+
+def merge_observation(c, table, row, keys):
+    """Keep the same best observation for local rekeys and peer imports."""
+    where=' AND '.join(k+'=?' for k in keys)
+    key=tuple(row[k] for k in keys)
+    existing=c.execute(f'SELECT * FROM {table} WHERE {where}',key).fetchone()
+    if not existing:
+        names=','.join(row)
+        params=','.join('?' for _ in row)
+        c.execute(f'INSERT INTO {table}({names}) VALUES({params})',tuple(row.values()))
+    elif table!='upload_events' and rank(table,row)>rank(table,dict(existing)):
+        sets=','.join(k+'=?' for k in row)
+        c.execute(f'UPDATE {table} SET {sets} WHERE {where}',tuple(row.values())+key)
 
 
 def cloud_status(observations):
@@ -67,6 +110,43 @@ def load(path, default=None):
         return default
 
 
+def recorded_path(path):
+    windows = PureWindowsPath(path)
+    return windows if windows.drive else PurePosixPath(path)
+
+
+def relocated_source(record, actual_output):
+    source, output = (recorded_path(record[field]) for field in ('source', 'output'))
+    expected_sha = record.get('source_sha256')
+    if not expected_sha or source.anchor != output.anchor or not source.is_absolute() or not output.is_absolute():
+        return None
+
+    actual_base = Path(actual_output).parent
+    original_base = output.parent
+    while original_base not in source.parents:
+        if original_base == original_base.parent or not actual_base.name:
+            return None
+        actual_base = actual_base.parent
+        original_base = original_base.parent
+
+    candidate = actual_base.joinpath(*source.relative_to(original_base).parts)
+    if candidate == Path(record['source']):
+        return None
+    try:
+        if candidate.is_symlink() or str(candidate) == str(actual_output):
+            return None
+        before = candidate.stat()
+        if before.st_size != (record.get('source_state') or {}).get('size'):
+            return None
+        if digest(candidate) != expected_sha:
+            return None
+        after = candidate.stat()
+        if (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns):
+            return candidate
+    except OSError:
+        return None
+
+
 class Ledger:
     def __init__(self, data_dir, roots=(), mounted=None):
         self.data_dir = Path(data_dir)
@@ -76,11 +156,10 @@ class Ledger:
         self.mounted = lambda root: not remote(root) and (mounted or os.path.ismount)(root)
         self._scan_lock = threading.Lock()
         self.job = {'running': False, 'phase': '尚未扫描', 'processed': 0, 'total': 0, 'errors': []}
-        with self.connect() as c:
+        with closing(self.connect()) as c,c:
             c.executescript(SCHEMA)
             media_catalog.initialize(c)
             c.execute('PRAGMA user_version=3')
-        with self.connect() as c:
             if c.execute("SELECT 1 FROM settings WHERE key='last_scan'").fetchone():
                 self.job['phase'] = '已载入最近核对结果'
         try:
@@ -105,48 +184,72 @@ class Ledger:
         c.execute('INSERT OR IGNORE INTO evidence VALUES(?,?,?,?,?)', (key, kind, reference, now(), text))
         return key
 
-    def merge_identity(self, c, old_id, canonical_id):
-        if old_id==canonical_id:
+    @staticmethod
+    def merge_identity(c, old_id, canonical_id):
+        if old_id == canonical_id:
             return
-        c.execute('INSERT OR IGNORE INTO locations SELECT ?,path,name,volume,availability,size,mtime_ns,last_checked FROM locations WHERE file_id=?',(canonical_id,old_id))
-        c.execute('DELETE FROM locations WHERE file_id=?',(old_id,))
+        old, target = (c.execute('SELECT * FROM files WHERE id=?',(key,)).fetchone()
+                       for key in (old_id, canonical_id))
+        if old['role'] != target['role'] or (old['sha256'] is not None and target['sha256'] is not None
+                and old['sha256'].lower() != target['sha256'].lower()):
+            raise ValueError('文件角色或哈希冲突')
+        Ledger.merge_fields(c, target, old)
+
+        # Only these keys can collide when the file id changes. Compare both
+        # observations under the new id, just as when importing a snapshot.
+        for table, field, keys in (
+            ('locations','file_id',('path',)),
+            ('timeline','file_id',()),
+            ('metadata_archives','output_id',('evidence_id','path','observed_at')),
+            ('local_removals','file_id',('path','evidence_id')),
+        ):
+            c.execute(f'UPDATE OR IGNORE {table} SET {field}=? WHERE {field}=?',(canonical_id,old_id))
+            for row in c.execute(f'SELECT * FROM {table} WHERE {field}=?',(old_id,)).fetchall():
+                incoming = dict(row)
+                incoming[field] = canonical_id
+                merge_observation(c,table,incoming,(field,*keys))
+            c.execute(f'DELETE FROM {table} WHERE {field}=?',(old_id,))
         for link in c.execute('SELECT * FROM links WHERE source_id=? OR output_id=?',(old_id,old_id)).fetchall():
             c.execute('INSERT OR IGNORE INTO links VALUES(?,?,?)',(canonical_id if link['source_id']==old_id else link['source_id'],canonical_id if link['output_id']==old_id else link['output_id'],link['evidence_id']))
         c.execute('DELETE FROM links WHERE source_id=? OR output_id=?',(old_id,old_id))
-        c.execute('UPDATE validation SET file_id=? WHERE file_id=?',(canonical_id,old_id))
-        c.execute('UPDATE cloud_items SET file_id=? WHERE file_id=?',(canonical_id,old_id))
-        c.execute('INSERT OR IGNORE INTO timeline SELECT ?,payload,evidence_id,checked_at FROM timeline WHERE file_id=?',(canonical_id,old_id))
-        c.execute('DELETE FROM timeline WHERE file_id=?',(old_id,))
-        c.execute('UPDATE media_probes SET file_id=? WHERE file_id=?',(canonical_id,old_id))
-        c.execute('UPDATE metadata_archives SET output_id=? WHERE output_id=?',(canonical_id,old_id))
-        c.execute('UPDATE local_removals SET file_id=? WHERE file_id=?',(canonical_id,old_id))
-        old=c.execute('SELECT camera_name FROM files WHERE id=?',(old_id,)).fetchone()
-        if old:
-            c.execute('UPDATE files SET camera_name=COALESCE(camera_name,?) WHERE id=?',(old[0],canonical_id))
+        # Volume markers are keyed only by path. These other primary keys
+        # also exclude file_id, so reassigning them retains every observation.
+        for table in ('validation','cloud_items','media_probes'):
+            c.execute(f'UPDATE {table} SET file_id=? WHERE file_id=?',(canonical_id,old_id))
+        c.execute('UPDATE file_redirects SET canonical_id=? WHERE canonical_id=?',(canonical_id,old_id))
         c.execute('INSERT OR REPLACE INTO file_redirects VALUES(?,?,?)',(old_id,canonical_id,now()))
         c.execute('DELETE FROM files WHERE id=?',(old_id,))
 
+    @staticmethod
+    def merge_fields(c, target, incoming):
+        def prefer(key):
+            return min((v for v in (target[key], incoming[key]) if v is not None), default=None)
+        digest = target['sha256'] or incoming['sha256']
+        c.execute('UPDATE files SET sha256=?,bytes=?,camera_name=?,recorded=?,first_seen=? WHERE id=?',
+                  (digest.lower() if digest else None,prefer('bytes'),prefer('camera_name'),
+                   prefer('recorded'),prefer('first_seen'),target['id']))
+
     def file(self, c, path, role, sha=None, size=None, camera=None):
         path = str(path)
-        if role=='original' and not camera and re.match(r'^(CAM|DJI)_\d',Path(path).name,re.I):
-            camera=Path(path).name
-        if sha and not re.fullmatch('[a-fA-F0-9]{64}', sha):
-            sha = None
-        row = c.execute('SELECT * FROM files WHERE role=? AND sha256=?', (role, sha)).fetchone() if sha else None
-        if row is None:
-            previous = c.execute('SELECT f.* FROM files f JOIN locations l ON l.file_id=f.id WHERE l.path=? AND f.role=? ORDER BY l.last_checked DESC', (path, role)).fetchall()
-            row = next((r for r in previous if not sha or not r['sha256'] or r['sha256'] == sha), None)
-        if row and sha:
-            duplicates=c.execute('SELECT f.* FROM files f JOIN locations l ON l.file_id=f.id WHERE l.path=? AND f.role=? AND f.id!=?',(path,role,row['id'])).fetchall()
-            for duplicate in duplicates:
-                if not duplicate['sha256'] or duplicate['sha256']==sha:
-                    self.merge_identity(c,duplicate['id'],row['id'])
-        fid = row['id'] if row else uuid.uuid4().hex
-        stamp = re.search(r'(20\d{6})_?(\d{6})', Path(path).name)
+        if role=='original' and not camera and re.match(r'^(CAM|DJI)_\d',recorded_path(path).name,re.I):
+            camera=recorded_path(path).name
+        sha = sha.lower() if sha and re.fullmatch('[a-fA-F0-9]{64}', sha) else None
+        previous = c.execute("""SELECT f.id,f.sha256 FROM files f JOIN locations l ON l.file_id=f.id
+            WHERE l.path=? AND f.role=? ORDER BY l.last_checked DESC,f.id""",(path,role)).fetchall()
+        if sha:
+            matches = {r['id'] for r in previous if r['sha256'] is None or r['sha256'].lower()==sha}
+            matches.update(r[0] for r in c.execute(
+                'SELECT id FROM files WHERE role=? AND sha256=? COLLATE NOCASE',(role,sha)))
+            fid = min(matches) if matches else uuid.uuid4().hex
+            for duplicate in sorted(matches - {fid}):
+                self.merge_identity(c,duplicate,fid)
+        else:
+            fid = previous[0]['id'] if previous else uuid.uuid4().hex
+        stamp = re.search(r'(20\d{6})_?(\d{6})', recorded_path(path).name)
         recorded = stamp[1] + '_' + stamp[2] if stamp else None
         c.execute('INSERT OR IGNORE INTO files VALUES(?,?,?,?,?,?,?)', (fid, role, sha, size, camera, recorded, now()))
         c.execute('UPDATE files SET sha256=COALESCE(sha256,?),bytes=COALESCE(?,bytes),camera_name=COALESCE(camera_name,?),recorded=COALESCE(recorded,?) WHERE id=?', (sha, size, camera, recorded, fid))
-        c.execute('INSERT OR IGNORE INTO locations(file_id,path,name,volume) VALUES(?,?,?,?)', (fid, path, Path(path).name, self.volume(path)))
+        c.execute('INSERT OR IGNORE INTO locations(file_id,path,name,volume) VALUES(?,?,?,?)', (fid, path, recorded_path(path).name, self.volume(path)))
         return fid
 
     def compression(self, c, record_path, record, actual_output=None):
@@ -154,7 +257,12 @@ class Ledger:
         if not src or not out:
             return
         src_state, out_state = record.get('source_state') or {}, record.get('output_state') or {}
+        candidate = None
+        if actual_output and str(actual_output) != record.get('output'):
+            candidate = relocated_source(record, actual_output)
         sid = self.file(c, src, 'original', record.get('source_sha256'), src_state.get('size'))
+        if candidate is not None:
+            sid = self.file(c, candidate, 'original', record.get('source_sha256'), src_state.get('size'))
         oid = self.file(c, out, 'compressed', record.get('output_sha256'), out_state.get('size'))
         eid = self.evidence(c, 'compression_record', str(record_path), record)
         c.execute('INSERT OR IGNORE INTO links VALUES(?,?,?)', (sid, oid, eid))
@@ -173,11 +281,107 @@ class Ledger:
         state = 'hash_verified' if keep_hash else ('recorded' if valid else 'unverified')
         c.execute('INSERT INTO validation(path,file_id,evidence_id,expected_sha,expected_size,expected_mtime,state) VALUES(?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET file_id=excluded.file_id,evidence_id=excluded.evidence_id,expected_sha=excluded.expected_sha,expected_size=excluded.expected_size,expected_mtime=excluded.expected_mtime,state=excluded.state', (str(out), oid, eid, record.get('output_sha256'), out_state.get('size'), out_state.get('mtime_ns'), state))
 
+        return sid, oid
+
+    def index_completed_compression(self, manifest):
+        """Read a completed receipt and index both recordings without a library scan."""
+        manifest = Path(manifest)
+        output = manifest.with_name(manifest.name.removesuffix('.dji.json'))
+        try:
+            manifest_before = manifest.stat()
+        except OSError:
+            return False
+        record = load(manifest)
+        if not isinstance(record, dict) or record.get('verified') is not True:
+            return False
+        if not all(isinstance(record.get(key), str) and record[key] for key in ('source', 'output')):
+            return False
+        if recorded_path(record['output']).name != output.name:
+            return False
+        expected_sha = record.get('output_sha256')
+        if not isinstance(expected_sha, str) or not re.fullmatch(r'[0-9a-f]{64}', expected_sha):
+            return False
+
+        def stamp(path):
+            stat = path.stat()
+            return stat.st_size, stat.st_mtime_ns
+
+        try:
+            output_stamp = stamp(output)
+            paths = [manifest, output]
+            metadata = record.get('metadata_preservation')
+            if metadata:
+                name = metadata['name']
+                if name != Path(name).name or '/' in name or chr(92) in name:
+                    return False
+                paths.append(output.parent / name)
+            states = [stamp(path) for path in paths]
+            if states[0] != (manifest_before.st_size, manifest_before.st_mtime_ns):
+                return False
+            fingerprint = json.dumps(states)
+        except OSError:
+            return False
+
+        key = 'indexed_compression:' + str(manifest)
+        with self._scan_lock, self.connect() as c:
+            previous = c.execute(
+                "SELECT v.checked_size,v.checked_mtime,s.value FROM validation v "
+                "LEFT JOIN settings s ON s.key=? WHERE v.path=? AND v.state='hash_verified' AND v.expected_sha=?",
+                (key, str(output), expected_sha),
+            ).fetchone()
+            expected_size = (record.get('output_state') or {}).get('size')
+            previously_checked = previous and (previous['checked_size'], previous['checked_mtime']) == output_stamp
+            if previously_checked and previous['value'] == fingerprint:
+                return False
+            if output_stamp[0] != expected_size or (not previously_checked and digest(output) != expected_sha):
+                c.execute("UPDATE validation SET state='changed',checked_size=?,checked_mtime=?,checked_at=?,error=? "
+                          "WHERE path=? AND expected_sha=?",
+                          (*output_stamp, now(), '成品大小或 SHA-256 与压缩记录不一致', str(output), expected_sha))
+                return False
+            if json.dumps([stamp(path) for path in paths]) != fingerprint:
+                return False
+
+            sid, oid = self.compression(c, manifest, record, str(output))
+            validation = c.execute('SELECT state FROM validation WHERE path=?', (str(output),)).fetchone()
+            if validation['state'] == 'unverified':
+                return False
+            if json.dumps([stamp(path) for path in paths]) != fingerprint:
+                raise ValueError('自动索引时压缩成品或凭据发生变化')
+
+            self.observe_locations(c, (sid, oid))
+            c.execute("UPDATE locations SET availability='present',size=?,mtime_ns=?,last_checked=? WHERE file_id=? AND path=?",
+                      (*output_stamp, now(), oid, str(output)))
+            c.execute("UPDATE validation SET state='hash_verified',checked_size=?,checked_mtime=?,checked_at=?,error=NULL WHERE path=?",
+                      (*output_stamp, now(), str(output)))
+            for fid, field in ((sid, 'source'), (oid, 'output')):
+                name = recorded_path(record[field]).name
+                self.save_timeline(fid, name, record.get(field + '_probe'),
+                                   f'{manifest} #{field}', connection=c)
+            c.execute('INSERT OR REPLACE INTO settings VALUES(?,?)', (key, fingerprint))
+        return True
+
+    def sync_attached_compressions(self):
+        """Find portable compression receipts on connected media drives."""
+        indexed, errors = 0, []
+        for root in self.roots:
+            if not self.mounted(str(root)):
+                continue
+            for path in self.selected_paths(root):
+                if not path.name.endswith('.dji.json'):
+                    continue
+                try:
+                    indexed += self.index_completed_compression(path)
+                except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
+                    errors.append(f'{path}: {error}')
+        return indexed, errors
+
     def selected_paths(self, root):
         # Scan active media across arbitrary folder names, not only date folders.
         # Backups and application dependencies remain outside the media catalogue.
         skip={'System Volume Information','$RECYCLE.BIN','.Trashes','.Spotlight-V100','.fseventsd','.git','.venv','vendor','node_modules','bin','runtime'}
         for current,dirs,names in os.walk(root,followlinks=False):
+            if Path(current).name=='.qingsave':
+                dirs[:]=[d for d in dirs if d.lower()!='exchange']
             dirs[:]=[d for d in dirs if d not in skip and not re.search(r'backup|备份|归档',d,re.I) and not d.endswith(('.sparsebundle','.app','.photoslibrary')) and not (Path(current)/d).is_symlink() and (not d.startswith('.') or d=='.qingsave')]
             for n in names:
                 p=Path(current)/n
@@ -202,14 +406,16 @@ class Ledger:
                 except (KeyError, ValueError):
                     continue
 
-    def observe_locations(self, c):
-        for loc in c.execute('SELECT * FROM locations').fetchall():
+    def observe_locations(self, c, file_ids=None):
+        query = 'SELECT * FROM locations'
+        if file_ids is not None:
+            query += ' WHERE file_id IN (?,?)'
+        for loc in c.execute(query, file_ids or ()).fetchall():
+            if remote(loc['path']):continue
             root = loc['volume']
             if not root or not self.mounted(root):
                 state, size, mtime = ('deleted' if loc['availability']=='deleted' else 'offline'), None, None
-                if remote(loc['path']):continue
             else:
-                if remote(loc['path']):continue
                 try:
                     p = Path(loc['path'])
                     if p.is_symlink():
@@ -241,7 +447,7 @@ class Ledger:
                         rec = load(p)
                         if isinstance(rec, dict):
                             actual = str(p)[:-len('.dji.json')]
-                            if rec.get('output') and Path(rec['output']).name == Path(actual).name:
+                            if rec.get('output') and recorded_path(rec['output']).name == Path(actual).name:
                                 self.compression(c, p, rec, actual)
                             else:
                                 self.compression(c, p, rec)
@@ -255,7 +461,7 @@ class Ledger:
                         self.job['errors'].append(str(e))
                 self.import_history(c)
                 self.observe_locations(c)
-                candidates = c.execute("SELECT v.*,l.size,l.mtime_ns FROM validation v JOIN locations l ON l.file_id=v.file_id AND l.path=v.path WHERE l.availability='present' AND l.path NOT LIKE 'windows-desktop:%' AND v.expected_sha IS NOT NULL AND v.state!='unverified'").fetchall()
+                candidates = c.execute("SELECT v.*,l.size,l.mtime_ns FROM validation v JOIN effective_locations l ON l.file_id=v.file_id AND l.path=v.path WHERE l.availability='present' AND l.path NOT LIKE 'windows-desktop:%' AND l.path NOT LIKE 'qingsave:%' AND v.expected_sha IS NOT NULL AND v.state!='unverified'").fetchall()
             self.job.update(phase='校验压缩版内容' if hash_outputs else '核对压缩记录', total=len(candidates))
             for idx, row in enumerate(candidates):
                 self.job.update(processed=idx, file=Path(row['path']).name)
@@ -367,8 +573,10 @@ class Ledger:
         with self.connect() as c:
             files = [dict(r) for r in c.execute('SELECT * FROM files ORDER BY recorded DESC,first_seen DESC')]
             locs = {}
-            for r in c.execute('SELECT * FROM locations'):
+            places={(r[0],r[1]):r[2] for r in c.execute("SELECT file_id,path,place FROM catalog_places WHERE path LIKE 'windows-desktop:%'")}
+            for r in c.execute('SELECT * FROM distinct_locations'):
                 observation=dict(r)
+                observation['place']=places.get((r['file_id'],r['path']),_place(r['path']))
                 if not remote(observation['path']) and observation['availability']!='deleted' and observation['volume'] and not self.mounted(observation['volume']):
                     observation['availability']='offline'
                 locs.setdefault(r['file_id'], []).append(observation)
@@ -445,10 +653,10 @@ class Ledger:
         with self.connect() as c:
             return [dict(r) for r in c.execute('SELECT path,kind,observed_at FROM cloud_inventory ORDER BY path DESC')]
 
-    def save_timeline(self, file_id, name, probe_data=None, reference='filename', measured_at=None, probe_error=None):
+    def save_timeline(self, file_id, name, probe_data=None, reference='filename', measured_at=None, probe_error=None, connection=None):
         rules=load(self.data_dir/'timeline-rules.json',{})
         probe_kind='failed_ffprobe' if probe_error else ('fresh_ffprobe' if measured_at else ('provided_probe_snapshot' if probe_data else 'retained_saved_probe'))
-        with self.connect() as c:
+        with (nullcontext(connection) if connection is not None else self.connect()) as c:
             file=c.execute('SELECT * FROM files WHERE id=?',(file_id,)).fetchone()
             old=c.execute('SELECT t.payload,e.payload AS evidence FROM timeline t JOIN evidence e ON e.id=t.evidence_id WHERE file_id=?',(file_id,)).fetchone()
             if old and probe_data is None:
@@ -498,7 +706,7 @@ class Ledger:
                     ids=c.execute('SELECT DISTINCT f.file_id FROM catalog_files f JOIN locations l ON l.file_id=f.file_id WHERE l.path=? AND f.recorded_file_bytes=? AND f.observed_present_copy_count=0 AND f.video_codec IS NULL AND (f.probe_state IS NULL OR f.probe_state IN (\'not_observed\',\'partial\'))',(old_path,size)).fetchall()
                     if len(ids)!=1:continue
                     fid=ids[0][0]
-                    mtimes={r[0] for r in c.execute("SELECT mtime_ns FROM locations WHERE file_id=? AND path NOT LIKE 'windows-desktop:%' AND mtime_ns IS NOT NULL",(fid,))}
+                    mtimes={r[0] for r in c.execute("SELECT mtime_ns FROM locations WHERE file_id=? AND path NOT LIKE 'windows-desktop:%' AND path NOT LIKE 'qingsave:%' AND mtime_ns IS NOT NULL",(fid,))}
                     for record in c.execute('SELECT source_id,output_id,full_record_json FROM catalog_compression WHERE source_id=? OR output_id=?',(fid,fid)):
                         payload=json.loads(record['full_record_json']);state=payload.get('source_state' if record['source_id']==fid else 'output_state') or {}
                         if state.get('mtime_ns') is not None:mtimes.add(state['mtime_ns'])
@@ -520,7 +728,7 @@ class Ledger:
         try:
             self.job.update(running=True,phase='读取录制时间线',processed=0,errors=[])
             with self.connect() as c:
-                rows=c.execute("SELECT f.*,l.path,l.size,l.mtime_ns,l.availability,l.volume FROM files f LEFT JOIN locations l ON l.file_id=f.id WHERE (l.path IS NULL OR l.path NOT LIKE 'windows-desktop:%') AND f.role IN ('original','compressed','proxy','partial','diagnostic') ORDER BY f.id,l.last_checked DESC").fetchall()
+                rows=c.execute("SELECT f.*,l.path,l.size,l.mtime_ns,l.availability,l.volume FROM files f LEFT JOIN effective_locations l ON l.file_id=f.id WHERE (l.path IS NULL OR l.path NOT LIKE 'windows-desktop:%' AND l.path NOT LIKE 'qingsave:%') AND f.role IN ('original','compressed','proxy','partial','diagnostic') ORDER BY f.id,l.last_checked DESC").fetchall()
             grouped={}
             for r in rows:grouped.setdefault(r['id'],[]).append(r)
             self.job['total']=len(grouped)
@@ -570,7 +778,7 @@ class Ledger:
         grouped = {}
         seen = set()
         with self.connect() as c:
-            rows = c.execute("SELECT v.*,l.size,l.mtime_ns,f.sha256 FROM validation v JOIN locations l ON l.file_id=v.file_id AND l.path=v.path JOIN files f ON f.id=v.file_id WHERE v.state='hash_verified' AND l.availability='present' AND l.path NOT LIKE 'windows-desktop:%' AND NOT EXISTS (SELECT 1 FROM cloud_items i JOIN cloud_groups g ON g.id=i.group_id WHERE i.file_id=v.file_id AND g.state='cloud_verified') ORDER BY v.path").fetchall()
+            rows = c.execute("SELECT v.*,l.size,l.mtime_ns,f.sha256 FROM validation v JOIN effective_locations l ON l.file_id=v.file_id AND l.path=v.path JOIN files f ON f.id=v.file_id WHERE v.state='hash_verified' AND l.availability='present' AND l.path NOT LIKE 'windows-desktop:%' AND l.path NOT LIKE 'qingsave:%' AND NOT EXISTS (SELECT 1 FROM cloud_items i JOIN cloud_groups g ON g.id=i.group_id WHERE i.file_id=v.file_id AND g.state='cloud_verified') ORDER BY v.path").fetchall()
         with self.connect() as c:
             proven_metadata=set()
             for g in c.execute("SELECT g.path,e.payload FROM cloud_groups g JOIN evidence e ON e.id=g.evidence_id WHERE g.state='cloud_verified'"):
@@ -632,7 +840,7 @@ class Ledger:
         """Current complete folder snapshots for human cloud-detail readback, not upload actions."""
         grouped={}
         with self.connect() as c:
-            entries=c.execute("SELECT v.*,l.size,l.mtime_ns FROM validation v JOIN locations l ON l.path=v.path AND l.file_id=v.file_id WHERE v.state='hash_verified' AND l.availability='present' AND l.path NOT LIKE 'windows-desktop:%' ORDER BY v.path").fetchall()
+            entries=c.execute("SELECT v.*,l.size,l.mtime_ns FROM validation v JOIN effective_locations l ON l.path=v.path AND l.file_id=v.file_id WHERE v.state='hash_verified' AND l.availability='present' AND l.path NOT LIKE 'windows-desktop:%' AND l.path NOT LIKE 'qingsave:%' ORDER BY v.path").fetchall()
         for r in entries:
             p=Path(r['path'])
             if not self.mounted(self.volume(p) or ''):
@@ -677,15 +885,14 @@ class Ledger:
         root=next((r for r in reversed(self.roots) if self.mounted(str(r))),None)
         if root is None:
             return None
-        folder=root/'.qingsave'/'upload-management';folder.mkdir(parents=True,exist_ok=True)
+        from catalog_sync import atomic, backup, read, safe
+        folder=safe(root/'.qingsave'/'upload-management',root)
+        folder.mkdir(parents=True,exist_ok=True)
         target=folder/'upload-management.sqlite3'
-        with self.connect() as source, sqlite3.connect(str(target)) as destination:
-            source.backup(destination)
-            if destination.execute('PRAGMA quick_check').fetchone()[0]!='ok':
-                raise ValueError('SSD管理库副本校验失败')
+        backup(self,target)
         rules=self.data_dir/'timeline-rules.json'
         if rules.is_file():
-            temp=folder/'timeline-rules.json.tmp';temp.write_bytes(rules.read_bytes());temp.replace(folder/'timeline-rules.json')
+            atomic(folder/'timeline-rules.json',read(rules,4<<20))
         return str(target)
 
     def record_batch_event(self, batch_id, state, reference, observation):
@@ -695,6 +902,8 @@ class Ledger:
             row=c.execute('SELECT manifest FROM upload_batches WHERE id=?',(batch_id,)).fetchone()
             if row is None:
                 raise ValueError('未知上传批次')
+            if any(remote(i.get('local_path','')) or remote(i.get('original_path','')) for g in json.loads(row[0])['groups'] for i in g['files']):
+                raise ValueError('远端批次不能在本机登记上传')
             eid=self.evidence(c,'client_upload_observation',reference,observation)
             c.execute('INSERT INTO upload_events(batch_id,state,at,evidence_id) VALUES(?,?,?,?)',(batch_id,state,now(),eid))
             c.execute('UPDATE upload_batches SET state=? WHERE id=?',(state,batch_id))
@@ -725,3 +934,20 @@ class Ledger:
                 cells=['' if value is None else str(value) for value in row.values()]
                 w.writerow(["'"+cell if cell.startswith(('=','+','-','@','\t','\r')) else cell for cell in cells])
         return '\ufeff'+out.getvalue()
+
+
+def sync_mac_mount():
+    import applog
+
+    roots = tuple(Path('/Volumes') / name for name in ('Data', 'Weihao'))
+    ledger = Ledger(applog.DATA_DIR, roots)
+    indexed, errors = ledger.sync_attached_compressions()
+    from catalog_sync import sync_all
+    sync_all(ledger)
+    applog.write('时间线', f'接盘自动核对：新增或更新 {indexed} 组原片与压缩版')
+    for error in errors:
+        applog.write('时间线', error)
+
+
+if __name__ == '__main__' and sys.platform == 'darwin':
+    sync_mac_mount()

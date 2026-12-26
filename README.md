@@ -129,3 +129,6 @@ OpenOSV 使用 Apache-2.0 许可，许可见 `vendor/OpenOSV-LICENSE`，其运�
 - 观测时间与真实probe捕获时间分离；保留旧probe不能标成新测量。历史path+size+mtime缓存只补无当前副本和未知codec，不作为合并、压缩或删除依据；模糊cache码率仅作raw tag。
 - catalog_cloud_artifacts覆盖JSON/ZIP，metadata包可关联云端计数/字节证据；不宣称云端hash。开始时间来源、未校准内嵌观测和推断置信度可直接查。
 - CSV导出附带独立的逐文件完整规格表；回归tools/test_media_catalog.py。部署SSD只更新应用代码与管理库快照，保留portable标记、二进制、旧队列和偏好。
+
+### 记录同步与完整性
+在上传管理页查看各设备状态、检查缺少副本记录的原片或配置 SFTP。素材盘也可自动交换记录。只同步元数据，绝不发送视频。见[配置和命令行用法](docs/catalog-sync.md)。

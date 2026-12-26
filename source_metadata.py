@@ -157,35 +157,86 @@ def preserved_ranges(source,selected_track_id=None,all_picture_tracks=False):
     return ranges,tracks
 
 
+def windows_volume_has_named_streams(source, kernel):
+    import ctypes
+    from ctypes import wintypes
+
+    volume = ctypes.create_unicode_buffer(32768)
+    kernel.GetVolumePathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    kernel.GetVolumePathNameW.restype = wintypes.BOOL
+    if not kernel.GetVolumePathNameW(str(source.resolve()), volume, len(volume)):
+        raise OSError(f'无法读取原片所在卷的路径（Windows 错误 {ctypes.get_last_error()}），原片保留')
+
+    kernel.GetVolumeInformationW.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR, wintypes.DWORD,
+    ]
+    kernel.GetVolumeInformationW.restype = wintypes.BOOL
+    flags = wintypes.DWORD()
+    if not kernel.GetVolumeInformationW(volume.value, None, 0, None, None, ctypes.byref(flags), None, 0):
+        raise OSError(f'无法确认原片所在卷是否支持扩展标签（Windows 错误 {ctypes.get_last_error()}），原片保留')
+    return bool(flags.value & 0x00040000)  # FILE_NAMED_STREAMS
+
+
+def windows_alternate_streams(source, kernel):
+    import ctypes
+    from ctypes import wintypes
+
+    # exFAT and FAT volumes have no named streams. AppleDouble, if present,
+    # is archived separately by preserve().
+    if not windows_volume_has_named_streams(source, kernel):
+        return {}
+
+    class Stream(ctypes.Structure):
+        _fields_ = [('size', ctypes.c_longlong), ('name', wintypes.WCHAR * 296)]
+
+    kernel.FindFirstStreamW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(Stream), wintypes.DWORD]
+    kernel.FindFirstStreamW.restype = wintypes.HANDLE
+    kernel.FindNextStreamW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Stream)]
+    kernel.FindNextStreamW.restype = wintypes.BOOL
+    kernel.FindClose.argtypes = [wintypes.HANDLE]
+    kernel.FindClose.restype = wintypes.BOOL
+    item = Stream()
+    handle = kernel.FindFirstStreamW(str(source.resolve()), 0, ctypes.byref(item), 0)
+    if handle == ctypes.c_void_p(-1).value:
+        error = ctypes.get_last_error()
+        if error == 38:  # ERROR_HANDLE_EOF
+            return {}
+        raise OSError(f'无法枚举扩展标签（Windows 错误 {error}），原片保留')
+
+    streams = {}
+    try:
+        while True:
+            if item.name != '::$DATA':
+                if item.size > 256 * 1024 * 1024:
+                    raise ValueError('扩展标签流异常过大，原片保留')
+                raw = Path(str(source) + item.name).read_bytes()
+                if len(raw) != item.size:
+                    raise OSError('扩展标签流在读取时发生变化，原片保留')
+                streams[item.name] = base64.b64encode(raw).decode('ascii')
+            if not kernel.FindNextStreamW(handle, ctypes.byref(item)):
+                error = ctypes.get_last_error()
+                if error != 38:
+                    raise OSError(f'扩展标签枚举中断（Windows 错误 {error}），原片保留')
+                return streams
+    finally:
+        kernel.FindClose(handle)
+
+
 def filesystem_metadata(source):
-    st=source.stat();attrs={}
-    if hasattr(os,'listxattr'):
-        for name in os.listxattr(source):attrs[name]=base64.b64encode(os.getxattr(source,name)).decode('ascii')
-    # NTFS tags may live in alternate streams rather than POSIX xattrs.
-    ads={}
-    if os.name=='nt':
+    st = source.stat()
+    attrs = {}
+    if hasattr(os, 'listxattr'):
+        for name in os.listxattr(source):
+            attrs[name] = base64.b64encode(os.getxattr(source, name)).decode('ascii')
+    ads = {}
+    if os.name == 'nt':
         import ctypes
-        from ctypes import wintypes
-        class Stream(ctypes.Structure):
-            _fields_=[('size',ctypes.c_longlong),('name',wintypes.WCHAR*296)]
-        kernel=ctypes.WinDLL('kernel32',use_last_error=True)
-        kernel.FindFirstStreamW.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,ctypes.POINTER(Stream),wintypes.DWORD];kernel.FindFirstStreamW.restype=wintypes.HANDLE
-        kernel.FindNextStreamW.argtypes=[wintypes.HANDLE,ctypes.POINTER(Stream)];kernel.FindNextStreamW.restype=wintypes.BOOL
-        kernel.FindClose.argtypes=[wintypes.HANDLE]
-        item=Stream();handle=kernel.FindFirstStreamW(str(source),0,ctypes.byref(item),0)
-        if handle==ctypes.c_void_p(-1).value:
-            if ctypes.get_last_error() not in {1,38}:raise OSError('无法枚举NTFS扩展标签，原片保留')
-        else:
-            try:
-                while True:
-                    if item.name!='::$DATA':
-                        if item.size>256*1024*1024:raise ValueError('扩展标签流异常过大，原片保留')
-                        ads[item.name]=base64.b64encode(Path(str(source)+item.name).read_bytes()).decode('ascii')
-                    if not kernel.FindNextStreamW(handle,ctypes.byref(item)):
-                        if ctypes.get_last_error()!=38:raise OSError('扩展标签枚举中断，原片保留')
-                        break
-            finally:kernel.FindClose(handle)
-    return {'mode':st.st_mode,'uid':getattr(st,'st_uid',None),'gid':getattr(st,'st_gid',None),'mtime_ns':st.st_mtime_ns,'atime_ns':st.st_atime_ns,'birthtime':getattr(st,'st_birthtime',None),'xattrs_base64':attrs,'alternate_streams_base64':ads}
+        ads = windows_alternate_streams(source, ctypes.WinDLL('kernel32', use_last_error=True))
+    return {'mode': st.st_mode, 'uid': getattr(st, 'st_uid', None), 'gid': getattr(st, 'st_gid', None),
+            'mtime_ns': st.st_mtime_ns, 'atime_ns': st.st_atime_ns, 'birthtime': getattr(st, 'st_birthtime', None),
+            'xattrs_base64': attrs, 'alternate_streams_base64': ads}
 
 
 def preserve(source,output,source_sha256,probe=None,cancel=None):
