@@ -111,7 +111,7 @@ def atomic(path, data):
     os.replace(f.name, path)
 
 
-def inspect_video(path, base, serial, cache, full, exe):
+def inspect_video(path, base, serial, cache, full, exe, failures=None):
     st = path.stat()
     rel = path.relative_to(base).as_posix()
     identity = [serial, rel, st.st_size, st.st_mtime_ns]
@@ -121,11 +121,14 @@ def inspect_video(path, base, serial, cache, full, exe):
         row = json.loads(slot.read_bytes()) if serial != 'unknown' else {}
     except (OSError, ValueError):
         row = {}
-    refresh = not row or (exe and row.get('error') == 'ffprobe unavailable')
+    attempt = key if serial != 'unknown' else (base, key)
+    if failures is not None and attempt in failures:
+        return failures[attempt]
+    refresh = not row or (exe and not row.get('probe') and row.get('error') in ('ffprobe unavailable', 'ffprobe failed'))
     dirty = refresh or (full and not row.get('sha256'))
     if refresh:
         probe, error = measure(path, exe)
-        row = dict(serial=serial, path=rel, size=st.st_size, mtime_ns=st.st_mtime_ns,
+        row.update(serial=serial, path=rel, size=st.st_size, mtime_ns=st.st_mtime_ns,
                    probe=probe, error=error, measured_at=utc() if probe else None,
                    fingerprint=fingerprint(path, st.st_size))
     # Cached measurements survive changes to the naming rules.
@@ -141,6 +144,8 @@ def inspect_video(path, base, serial, cache, full, exe):
         raise OSError('changed')
     if serial != 'unknown' and dirty:
         atomic(slot, row)
+    if failures is not None and row['error']:
+        failures[attempt] = row
     return row
 
 
@@ -153,6 +158,7 @@ def scan(roots, cache, exclusions=(), places=None, full=False, seconds=None):
     deadline = time.monotonic() + seconds if seconds is not None else float('inf')
     exe = shutil.which('ffprobe') or shutil.which('ffprobe', path=str(Path(__file__).parent/'bin'))
     volumes = []
+    failures = {}
     counts = dict(recording=0, obs=0, other=0, other_date=0, errors=0, partial=0)
     for root in roots:
         root = Path(root).absolute()
@@ -201,7 +207,7 @@ def scan(roots, cache, exclusions=(), places=None, full=False, seconds=None):
                             m2ts = len(header) > 196 and header[4] == header[196] == 0x47
                             if not (ts or m2ts):
                                 continue
-                        row = inspect_video(path, base, v['serial'], cache, full, exe)
+                        row = inspect_video(path, base, v['serial'], cache, full, exe, failures)
                         v['files'].append(row)
                         counts[row['classification']] += 1
                         if row['classification'] == 'other' and re.match(DATE_PREFIX, path.stem):

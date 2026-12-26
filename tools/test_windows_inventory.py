@@ -109,6 +109,23 @@ class Inventory(unittest.TestCase):
         self.assertEqual(d['counts']['errors'],0)
         self.assertEqual(self.probe.call_count,3)
 
+    def test_failed_probe_retries_once_per_scan(self):
+        folder = self.root/'clips'
+        folder.mkdir()
+        self.video.rename(folder/NAME)
+        self.probe.side_effect = [({}, 'ffprobe failed'), ({}, 'ffprobe failed'), (PROBE, None)]
+        with patch.object(win.shutil, 'which', return_value='ffprobe'):
+            self.scan(full=True)
+            failed = win.scan([folder, self.root], self.base/'cache')
+            self.assertEqual(failed['counts']['errors'], 2)
+            self.assertEqual(self.probe.call_count, 2)
+            recovered = self.scan()['volumes'][0]['files'][0]
+            self.assertEqual(recovered['probe'], PROBE)
+            self.assertIsNone(recovered['error'])
+            self.assertEqual(recovered['sha256'], hashlib.sha256(b'film').hexdigest())
+            self.assertEqual(self.scan()['volumes'][0]['files'][0], recovered)
+            self.assertEqual(self.probe.call_count, 3)
+
     def test_reclassify_cached_probe(self):
         self.video.rename(self.root/'2023-01-02_03-04-05_0123_D_DJI.mp4')
         with patch.object(win,'classify',return_value='other'):
