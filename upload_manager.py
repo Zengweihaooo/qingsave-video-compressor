@@ -37,6 +37,10 @@ PRAGMA user_version=2;
 '''
 
 
+def remote(path):
+    return str(path).lower().startswith('windows-desktop:')
+
+
 def now():
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')
 
@@ -69,7 +73,7 @@ class Ledger:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.data_dir / 'upload-management.sqlite3'
         self.roots = tuple(Path(p) for p in roots)
-        self.mounted = mounted or os.path.ismount
+        self.mounted = lambda root: not remote(root) and (mounted or os.path.ismount)(root)
         self._scan_lock = threading.Lock()
         self.job = {'running': False, 'phase': '尚未扫描', 'processed': 0, 'total': 0, 'errors': []}
         with self.connect() as c:
@@ -203,7 +207,9 @@ class Ledger:
             root = loc['volume']
             if not root or not self.mounted(root):
                 state, size, mtime = ('deleted' if loc['availability']=='deleted' else 'offline'), None, None
+                if remote(loc['path']):continue
             else:
+                if remote(loc['path']):continue
                 try:
                     p = Path(loc['path'])
                     if p.is_symlink():
@@ -242,14 +248,14 @@ class Ledger:
                 for p in paths:
                     if p.name.endswith('.dji.json'):
                         continue
-                    role = 'partial' if p.name.startswith('.') else ('compressed' if re.search(r'(?:^|_)CMP(?:_|\.)', p.name, re.I) else ('proxy' if p.suffix.lower() == '.lrf' else 'original'))
+                    role = 'partial' if p.name.startswith('.') else ('compressed' if re.search(r'(?:^|_)(?:CMP|compressed)(?:_|\.)', p.name, re.I) else ('proxy' if p.suffix.lower() == '.lrf' else 'original'))
                     try:
                         self.file(c, p, role, size=p.stat().st_size)
                     except OSError as e:
                         self.job['errors'].append(str(e))
                 self.import_history(c)
                 self.observe_locations(c)
-                candidates = c.execute("SELECT v.*,l.size,l.mtime_ns FROM validation v JOIN locations l ON l.file_id=v.file_id AND l.path=v.path WHERE l.availability='present' AND v.expected_sha IS NOT NULL AND v.state!='unverified'").fetchall()
+                candidates = c.execute("SELECT v.*,l.size,l.mtime_ns FROM validation v JOIN locations l ON l.file_id=v.file_id AND l.path=v.path WHERE l.availability='present' AND l.path NOT LIKE 'windows-desktop:%' AND v.expected_sha IS NOT NULL AND v.state!='unverified'").fetchall()
             self.job.update(phase='校验压缩版内容' if hash_outputs else '核对压缩记录', total=len(candidates))
             for idx, row in enumerate(candidates):
                 self.job.update(processed=idx, file=Path(row['path']).name)
@@ -363,7 +369,7 @@ class Ledger:
             locs = {}
             for r in c.execute('SELECT * FROM locations'):
                 observation=dict(r)
-                if observation['availability']!='deleted' and observation['volume'] and not self.mounted(observation['volume']):
+                if not remote(observation['path']) and observation['availability']!='deleted' and observation['volume'] and not self.mounted(observation['volume']):
                     observation['availability']='offline'
                 locs.setdefault(r['file_id'], []).append(observation)
             links = {}
@@ -396,7 +402,7 @@ class Ledger:
             cloud_state = cloud_status(cloud_all)
             if cloud_state=='cloud_verified' and any(not any(g['state']=='cloud_verified' for g in out['cloud']) for out in outs):
                 cloud_state='partial_verified'
-            eligible = any(v['state'] == 'hash_verified' and any(l['path'] == v['path'] and l['availability'] == 'present' and l['size'] == v['checked_size'] and l['mtime_ns'] == v['checked_mtime'] for l in out['locations']) and cloud_status(out['cloud']) not in {'cloud_verified','queued','uploading','paused','client_completed'} for out in outs for v in out['validation'])
+            eligible = any(not remote(v['path']) and v['state'] == 'hash_verified' and any(l['path'] == v['path'] and l['availability'] == 'present' and l['size'] == v['checked_size'] and l['mtime_ns'] == v['checked_mtime'] for l in out['locations']) and cloud_status(out['cloud']) not in {'cloud_verified','queued','uploading','paused','client_completed'} for out in outs for v in out['validation'])
             row = {**f, 'locations': locs.get(f['id'], []) if f['role']!='compressed' else [], 'outputs': outs, 'cloud_state': cloud_state, 'eligible': eligible}
             row['timeline'] = timelines.get(f['id']) or video_timeline.extract(f.get('recorded') or f.get('camera_name') or '', evidence='filename only; duration not measured')
             row['technical']=technical.get(f['id'],{})
@@ -407,7 +413,7 @@ class Ledger:
                 if not output['timeline'].get('camera_model') and row['timeline'].get('camera_model'):
                     output['timeline']={**output['timeline'],'camera_model':row['timeline']['camera_model'],'camera_model_source':'关联原片记录：'+row['timeline'].get('camera_model_source','')}
             row['camera_model']=row['timeline'].get('camera_model')
-            if status=='local' and not any(l['availability']=='present' for l in row['locations']+[x for o in outs for x in o['locations']]):
+            if status=='local' and not any(not remote(l['path']) and l['availability']=='present' for l in row['locations']+[x for o in outs for x in o['locations']]):
                 continue
             if status=='in_transfer' and cloud_state not in {'queued','uploading','paused','client_completed'}:
                 continue
@@ -423,6 +429,7 @@ class Ledger:
         with self.connect() as c:
             eid=self.evidence(c,'authorized_local_cleanup',reference,items)
             for item in items:
+                if remote(item['path']):raise ValueError('远端位置不能登记为本地清理')
                 p=Path(item['path'])
                 if p.exists() or p.is_symlink():raise ValueError('文件仍存在，不能登记为已清理')
                 locs=c.execute('SELECT l.*,f.role FROM locations l JOIN files f ON f.id=l.file_id WHERE path=?',(str(p),)).fetchall()
@@ -491,7 +498,7 @@ class Ledger:
                     ids=c.execute('SELECT DISTINCT f.file_id FROM catalog_files f JOIN locations l ON l.file_id=f.file_id WHERE l.path=? AND f.recorded_file_bytes=? AND f.observed_present_copy_count=0 AND f.video_codec IS NULL AND (f.probe_state IS NULL OR f.probe_state IN (\'not_observed\',\'partial\'))',(old_path,size)).fetchall()
                     if len(ids)!=1:continue
                     fid=ids[0][0]
-                    mtimes={r[0] for r in c.execute('SELECT mtime_ns FROM locations WHERE file_id=? AND mtime_ns IS NOT NULL',(fid,))}
+                    mtimes={r[0] for r in c.execute("SELECT mtime_ns FROM locations WHERE file_id=? AND path NOT LIKE 'windows-desktop:%' AND mtime_ns IS NOT NULL",(fid,))}
                     for record in c.execute('SELECT source_id,output_id,full_record_json FROM catalog_compression WHERE source_id=? OR output_id=?',(fid,fid)):
                         payload=json.loads(record['full_record_json']);state=payload.get('source_state' if record['source_id']==fid else 'output_state') or {}
                         if state.get('mtime_ns') is not None:mtimes.add(state['mtime_ns'])
@@ -513,7 +520,7 @@ class Ledger:
         try:
             self.job.update(running=True,phase='读取录制时间线',processed=0,errors=[])
             with self.connect() as c:
-                rows=c.execute("SELECT f.*,l.path,l.size,l.mtime_ns,l.availability,l.volume FROM files f LEFT JOIN locations l ON l.file_id=f.id WHERE f.role IN ('original','compressed','proxy','partial','diagnostic') ORDER BY f.id,l.last_checked DESC").fetchall()
+                rows=c.execute("SELECT f.*,l.path,l.size,l.mtime_ns,l.availability,l.volume FROM files f LEFT JOIN locations l ON l.file_id=f.id WHERE (l.path IS NULL OR l.path NOT LIKE 'windows-desktop:%') AND f.role IN ('original','compressed','proxy','partial','diagnostic') ORDER BY f.id,l.last_checked DESC").fetchall()
             grouped={}
             for r in rows:grouped.setdefault(r['id'],[]).append(r)
             self.job['total']=len(grouped)
@@ -557,13 +564,13 @@ class Ledger:
             last = c.execute("SELECT value FROM settings WHERE key='last_scan'").fetchone()
             count = c.execute('SELECT COUNT(*) FROM files').fetchone()[0]
             evidence = c.execute('SELECT COUNT(*) FROM evidence').fetchone()[0]
-        return {'job': dict(self.job), 'last_scan': last[0] if last else None, 'db_path': str(self.db_path), 'logical_rows': len(rows), 'file_records': count, 'evidence_records': evidence, 'ready': sum(r['eligible'] for r in rows), 'in_transfer':sum(r['cloud_state'] in {'queued','uploading','paused','client_completed'} for r in rows), 'cloud_verified': sum(r['cloud_state']=='cloud_verified' for r in rows), 'local_rows':sum(any(l['availability']=='present' for l in r['locations']+[x for o in r['outputs'] for x in o['locations']]) for r in rows), 'roots': [{'path': str(r), 'mounted': bool(self.mounted(str(r)))} for r in self.roots]}
+        return {'job': dict(self.job), 'last_scan': last[0] if last else None, 'db_path': str(self.db_path), 'logical_rows': len(rows), 'file_records': count, 'evidence_records': evidence, 'ready': sum(r['eligible'] for r in rows), 'in_transfer':sum(r['cloud_state'] in {'queued','uploading','paused','client_completed'} for r in rows), 'cloud_verified': sum(r['cloud_state']=='cloud_verified' for r in rows), 'local_rows':sum(any(not remote(l['path']) and l['availability']=='present' for l in r['locations']+[x for o in r['outputs'] for x in o['locations']]) for r in rows), 'roots': [{'path': str(r), 'mounted': bool(self.mounted(str(r)))} for r in self.roots]}
 
     def prepare(self):
         grouped = {}
         seen = set()
         with self.connect() as c:
-            rows = c.execute("SELECT v.*,l.size,l.mtime_ns,f.sha256 FROM validation v JOIN locations l ON l.file_id=v.file_id AND l.path=v.path JOIN files f ON f.id=v.file_id WHERE v.state='hash_verified' AND l.availability='present' AND NOT EXISTS (SELECT 1 FROM cloud_items i JOIN cloud_groups g ON g.id=i.group_id WHERE i.file_id=v.file_id AND g.state='cloud_verified') ORDER BY v.path").fetchall()
+            rows = c.execute("SELECT v.*,l.size,l.mtime_ns,f.sha256 FROM validation v JOIN locations l ON l.file_id=v.file_id AND l.path=v.path JOIN files f ON f.id=v.file_id WHERE v.state='hash_verified' AND l.availability='present' AND l.path NOT LIKE 'windows-desktop:%' AND NOT EXISTS (SELECT 1 FROM cloud_items i JOIN cloud_groups g ON g.id=i.group_id WHERE i.file_id=v.file_id AND g.state='cloud_verified') ORDER BY v.path").fetchall()
         with self.connect() as c:
             proven_metadata=set()
             for g in c.execute("SELECT g.path,e.payload FROM cloud_groups g JOIN evidence e ON e.id=g.evidence_id WHERE g.state='cloud_verified'"):
@@ -625,7 +632,7 @@ class Ledger:
         """Current complete folder snapshots for human cloud-detail readback, not upload actions."""
         grouped={}
         with self.connect() as c:
-            entries=c.execute("SELECT v.*,l.size,l.mtime_ns FROM validation v JOIN locations l ON l.path=v.path AND l.file_id=v.file_id WHERE v.state='hash_verified' AND l.availability='present' ORDER BY v.path").fetchall()
+            entries=c.execute("SELECT v.*,l.size,l.mtime_ns FROM validation v JOIN locations l ON l.path=v.path AND l.file_id=v.file_id WHERE v.state='hash_verified' AND l.availability='present' AND l.path NOT LIKE 'windows-desktop:%' ORDER BY v.path").fetchall()
         for r in entries:
             p=Path(r['path'])
             if not self.mounted(self.volume(p) or ''):

@@ -120,3 +120,56 @@ A missing historical codec/rate/package remains unknown until actual retained
 measurement evidence can be supplied. The database never fabricates facts merely
 to make coverage percentages look complete. `PRAGMA quick_check` and
 `PRAGMA foreign_key_check` are useful integrity checks before copying a snapshot.
+
+## Windows inventory and places
+
+Use Python 3.10+ in the program directory. These PowerShell examples use
+illustrative drive letters. Keep manifests private and outside video folders.
+The first command scans all fixed drives. Repeat it to reuse cached measurements.
+
+```powershell
+py -3 windows_inventory.py --output .\inventory\manifest.json --max-seconds 1800
+py -3 windows_inventory.py H:\ --place mechanical_drive --hash --output .\inventory\hdd.json
+py -3 windows_inventory.py D:\ H:\ --place H:\=mechanical_drive --exclude D:\Games --output .\inventory\selected.json
+py -3 windows_inventory.py E:\ --place sd_card --output .\inventory\card.json
+```
+
+The scanner reads local media, caches by serial, relative path, bytes and mtime
+under %LOCALAPPDATA%\QingSave\inventory-v1, and finishes the current file before
+stopping. The time limit is soft, especially with full hashing. A rerun walks
+the tree again. Omit the limit for a final full pass. No probe executable means
+a recorded error. A sample hash never establishes identity. USB media type can
+remain unknown. Only a detected HDD or an explicit override selects
+mechanical_drive. Use sd_card only for an observed mounted camera card.
+
+Transfer the JSON privately to the catalogue host. Use the same command with
+--apply after reviewing counts. Omit --db for the normal app data directory.
+
+```sh
+python3 tools/import_windows_inventory.py manifest.json --db upload-management.sqlite3
+python3 tools/import_windows_inventory.py manifest.json --db upload-management.sqlite3 --apply
+```
+
+Before changes, Ledger makes a checked SQLite backup under
+`inventory-backups/<id>/.qingsave/upload-management/` beside the catalogue.
+For recovery, stop the app and open that snapshot separately before restoring
+with SQLite backup. Replayed and older volume observations are ignored. Only a
+complete volume walk without custom exclusions or traversal errors can advance
+missing state. Unknown serials and ambiguous matches are counted and skipped.
+Matching uses role and SHA-256 first, then original camera name plus exact bytes
+when either hash is absent. Matching stays within one role. A DJI counter
+or timestamp alone never links a derivative to its source.
+
+Each scan reclassifies cached measurements. Counts include `obs` separately
+and `other_date` as a subset of `other`. Only recordings enter by default.
+Add `--include-class obs` to preview or apply OBS entries, including from the
+same latest manifest after a default import. A missing camera timezone leaves
+the clock reading and duration intact without asserting a UTC instant.
+
+Check sqlite_master for the view before querying older catalogues.
+`catalog_places(file_id,place,label,path,state,observed_at,basis)` combines
+mac_drive, windows_desktop, mechanical_drive, sd_card, baidu_private and unknown.
+Present, missing and deleted are dated observations. Offline locations remain in
+catalog_locations. Cloud snapshots can be reported or verified (count and bytes).
+Card presence requires an explicit scan with no later matching copy receipt.
+Windows URIs are observations only and excluded from local file operations.
