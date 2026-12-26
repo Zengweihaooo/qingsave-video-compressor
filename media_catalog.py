@@ -126,10 +126,10 @@ CREATE VIEW catalog_files AS
  (SELECT max(checked_at) FROM validation WHERE file_id=f.id) AS content_validation_checked_at,
  (SELECT json_group_array(DISTINCT source_id) FROM links WHERE output_id=f.id) AS source_ids_json,
  (SELECT json_group_array(DISTINCT output_id) FROM links WHERE source_id=f.id) AS output_ids_json,
- (SELECT json_group_array(path) FROM locations WHERE file_id=f.id) AS all_local_paths_json,
- (SELECT json_group_array(path) FROM locations WHERE file_id=f.id AND availability='present') AS observed_present_paths_json,
- (SELECT max(last_checked) FROM locations WHERE file_id=f.id) AS local_last_checked,
- (SELECT count(*) FROM locations WHERE file_id=f.id AND availability='present') AS observed_present_copy_count,
+ (SELECT json_group_array(path) FROM locations WHERE file_id=f.id AND path NOT LIKE 'windows-desktop:%') AS all_local_paths_json,
+ (SELECT json_group_array(path) FROM locations WHERE file_id=f.id AND path NOT LIKE 'windows-desktop:%' AND availability='present') AS observed_present_paths_json,
+ (SELECT max(last_checked) FROM locations WHERE file_id=f.id AND path NOT LIKE 'windows-desktop:%') AS local_last_checked,
+ (SELECT count(*) FROM locations WHERE file_id=f.id AND path NOT LIKE 'windows-desktop:%' AND availability='present') AS observed_present_copy_count,
  (SELECT count(*) FROM local_removals WHERE file_id=f.id) AS explicit_local_removal_events,
  (SELECT max(removed_at) FROM local_removals WHERE file_id=f.id) AS last_removed_at,
  (SELECT json_group_array(DISTINCT cloud_folder) FROM catalog_cloud WHERE file_id=f.id) AS cloud_paths_json,
@@ -169,8 +169,43 @@ CREATE VIEW catalog_files AS
 '''
 
 
+PLACES = '''
+CREATE VIEW IF NOT EXISTS catalog_places(file_id,place,label,path,state,observed_at,basis) AS
+ WITH volumes AS (
+   SELECT j.key AS volume,j.value AS info FROM settings s,json_each(s.value) j
+   WHERE s.key='windows_inventory_volumes'
+ ), observations AS (
+   SELECT reference AS path,json_extract(payload,'$.observed_at') AS stamp,
+          json_extract(payload,'$.basis') AS basis,json_extract(payload,'$.place') AS place
+   FROM evidence WHERE kind='windows_inventory'
+ )
+ SELECT l.file_id,coalesce(o.place,json_extract(v.info,'$.place'),CASE WHEN l.path LIKE '/Volumes/%' THEN 'mac_drive' ELSE 'unknown' END),
+   coalesce(json_extract(v.info,'$.label'),l.volume_label,'unknown'),l.path,l.availability,l.last_checked,
+   CASE WHEN l.availability='missing' THEN 'absent on scan'
+        WHEN l.availability='deleted' THEN 'local cleanup'
+        ELSE coalesce(o.basis,'filesystem observation') END
+ FROM catalog_locations l LEFT JOIN volumes v ON v.volume=l.volume
+ LEFT JOIN observations o ON o.path=l.path AND o.stamp=l.last_checked
+ WHERE l.availability IN ('present','missing','deleted')
+ AND (o.place IS NOT 'sd_card' OR NOT EXISTS (
+   SELECT 1 FROM evidence e JOIN files f ON f.id=l.file_id
+   WHERE e.kind='camera_import' AND julianday(json_extract(e.payload,'$.verified_at'))>=julianday(l.last_checked)
+   AND (json_extract(e.payload,'$.sha256')=f.sha256 OR
+        (replace(json_extract(e.payload,'$.relative'),char(92),'/')=l.path_relative_to_volume
+         AND json_extract(e.payload,'$.size')=l.size AND json_extract(e.payload,'$.mtime_ns')=l.mtime_ns))))
+ UNION ALL
+ SELECT file_id,CASE WHEN '/'||cloud_folder LIKE '%/隐藏空间/%' THEN 'baidu_private' ELSE 'unknown' END,
+   'Baidu',rtrim(cloud_folder,'/')||'/'||name,
+   CASE WHEN verification_scope='count_and_bytes_only' THEN 'verified' ELSE 'reported' END,checked_at,
+   CASE WHEN verification_scope='count_and_bytes_only' THEN 'folder count and bytes' ELSE state END
+ FROM catalog_cloud WHERE state IN ('queued','uploading','paused','client_completed','cloud_verified')
+'''
+
+
 def initialize(c):
-    c.executescript(SCHEMA)
+    # executescript would implicitly commit a caller's import transaction.
+    for statement in SCHEMA.split(';'):
+        c.execute(statement)
     columns={r[1] for r in c.execute('PRAGMA table_info(media_probes)')}
     if 'container_duration_seconds' not in columns:
         c.execute('ALTER TABLE media_probes ADD COLUMN container_duration_seconds REAL')
@@ -179,10 +214,13 @@ def initialize(c):
             cd=number(json.loads(r['raw_probe_json']).get('format',{}).get('duration'));den=cd or r['duration_seconds']
             c.execute('UPDATE media_probes SET container_duration_seconds=?,calculated_file_average_bitrate_bps=?,calculated_bitrate_duration_basis=? WHERE id=?',(cd,r['source_size']*8/den if r['source_size'] and den else None,'format_duration' if cd else ('primary_video_duration_fallback' if den else 'unknown'),r['id']))
     prior=c.execute("SELECT value FROM settings WHERE key='catalog_schema_version'").fetchone()
-    if not prior or prior[0]!='5':
-        c.executescript(VIEWS)
-        c.execute("INSERT OR REPLACE INTO settings VALUES('catalog_schema_version','5')")
+    if not prior or prior[0]!='6':
+        for statement in VIEWS.split(';'):
+            c.execute(statement)
+        c.execute("INSERT OR REPLACE INTO settings VALUES('catalog_schema_version','6')")
+    c.execute(PLACES)
     descriptions={
+        'catalog_places':'Dated local, Windows, camera card and cloud evidence. Offline is not missing.',
         'catalog_files':'One row per file identity, not one row per recording or physical copy. Nullable facts are unknown. Compression evidence never derives from codec/bitrate alone.',
         'catalog_streams':'All streams of latest probe, including OSV fisheye pictures, camera data and timecode. Bitrates are reported bits/second; NULL is unknown, not zero.',
         'catalog_tags':'Every tag returned by ffprobe, indexed by file, format/stream scope and name. Complete binary source preservation is a separate metadata archive claim.',

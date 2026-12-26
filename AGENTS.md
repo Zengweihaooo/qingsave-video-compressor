@@ -180,3 +180,7 @@ python tools/selftest.py
 - 观测时间与真实probe捕获时间分离；保留旧probe不能标成新测量。历史path+size+mtime缓存只补无当前副本和未知codec，不作为合并、压缩或删除依据；模糊cache码率仅作raw tag。
 - catalog_cloud_artifacts覆盖JSON/ZIP，metadata包可关联云端计数/字节证据；不宣称云端hash。开始时间来源、未校准内嵌观测和推断置信度可直接查。
 - CSV导出附带独立的逐文件完整规格表；回归tools/test_media_catalog.py。部署SSD只更新应用代码与管理库快照，保留portable标记、二进制、旧队列和偏好。
+
+## Windows 只读清单
+- windows_inventory.py 独立扫描，tools/import_windows_inventory.py 默认只预览，--apply 先调用 Ledger.backup 再在同一事务写入。命令见 docs/media-catalog.md。清单、缓存和备份含私有数据，不进仓库。
+- windows-desktop:// 是远端观测，禁止在本机探测、清理或用于上传。只有更新的完整卷扫描可判缺失。catalog_places 的 sd_card 只来自显式卡扫描，历史导入记录不能证明卡上仍有文件。回归用 tools/test_windows_inventory.py。

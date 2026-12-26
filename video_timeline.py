@@ -10,7 +10,8 @@ import zipfile
 from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-RULE_VERSION=4
+from windows_inventory import DJI_DATED
+RULE_VERSION=5
 
 
 @lru_cache(maxsize=32)
@@ -28,6 +29,10 @@ def zone_info(key,force_bundled=False):
 
 
 def filename_start(name):
+    dated = DJI_DATED.match(Path(name).stem)
+    if dated:
+        try:return dt.datetime.strptime(dated['stamp'], '%Y-%m-%d_%H-%M-%S')
+        except ValueError:return None
     match=re.search(r'(20\d{6})_?(\d{6})',Path(name).name)
     if match:
         try:return dt.datetime.strptime(match[1]+match[2],'%Y%m%d%H%M%S')
@@ -45,6 +50,7 @@ def camera_model(name,probe=None,camera_name=''):
     if name.startswith(('CAM_','OSV_')) or name.endswith('.OSV'):return 'DJI Osmo 360','本人确认的 CAM / OSV 命名规则'
     if name.startswith('DJI_'):return 'DJI Osmo Action 3','本人确认的 DJI 命名规则'
     model=tags.get('com.apple.quicktime.model') or tags.get('model')
+    if not model and DJI_DATED.match(Path(name).stem):return 'DJI','文件名 D_DJI；具体型号未知'
     return (str(model),'源文件 model 标签') if model else (None,'型号待识别；不从 ORG/CMP 猜型号')
 
 
@@ -105,7 +111,8 @@ def extract(name,probe=None,evidence='filename',rules=None,camera_name=''):
     if duration is None:reason='视频未提供有效时长；无法计算结束时间' if probe else '没有可读取的视频或历史时长记录'
     elif not start:reason='已有时长，但没有可靠的录制开始时间'
     elif not end:reason='时区边界未确定，保留结束时间候选'
-    return {'start_camera':start.isoformat(sep=' ') if start else None,'duration_seconds':duration,'end_camera':end.isoformat(sep=' ',timespec='milliseconds') if end else None,'range_camera':start.isoformat(sep=' ')+' → '+end.isoformat(sep=' ',timespec='milliseconds') if start and end else None,'timezone':zone,'clock_note':note,'local_timezone':local_zone,'local_start':local_start,'local_end':local_end,'local_place':context.get('place'),'local_confidence':context.get('confidence'),'local_reference':context.get('reference'),'start_source':start_source,'duration_source':duration_source,'end_source':'calculated_start_plus_duration' if end else None,'end_candidates':end_candidates,'start_precision':'filename seconds; camera clock accuracy unmeasured' if start_source=='filename' else 'embedded metadata observation, not confirmed recording date','approximate_name':'APPROX' in str(name).upper(),'status':'duration_read' if start and duration is not None else ('duration_pending' if start else 'recording_time_pending'),'missing_reason':reason,'evidence':evidence,'camera_model':model,'camera_model_source':model_source,'embedded_creation_time':embedded,'rules_version':RULE_VERSION}
+    dated = DJI_DATED.match(Path(camera_name or name).stem)
+    return {'camera_counter':dated['counter'] if dated else None,'start_camera':start.isoformat(sep=' ') if start else None,'duration_seconds':duration,'end_camera':end.isoformat(sep=' ',timespec='milliseconds') if end else None,'range_camera':start.isoformat(sep=' ')+' → '+end.isoformat(sep=' ',timespec='milliseconds') if start and end else None,'timezone':zone,'clock_note':note,'local_timezone':local_zone,'local_start':local_start,'local_end':local_end,'local_place':context.get('place'),'local_confidence':context.get('confidence'),'local_reference':context.get('reference'),'start_source':start_source,'duration_source':duration_source,'end_source':'calculated_start_plus_duration' if end else None,'end_candidates':end_candidates,'start_precision':'filename seconds; camera clock accuracy unmeasured' if start_source=='filename' else 'embedded metadata observation, not confirmed recording date','approximate_name':'APPROX' in str(name).upper(),'status':'duration_read' if start and duration is not None else ('duration_pending' if start else 'recording_time_pending'),'missing_reason':reason,'evidence':evidence,'camera_model':model,'camera_model_source':model_source,'embedded_creation_time':embedded,'rules_version':RULE_VERSION}
 
 
 def probe(path):
